@@ -8,6 +8,7 @@ import {
   detectedFirmwareIdentity,
   downloadOutputCliFlag,
   firmwareIdentityMatches,
+  firmwareMatchesBootloader,
   flashReadinessMessage,
   hasWipeCscForRepartition,
   isRegularCscPackage,
@@ -49,6 +50,22 @@ describe("download destination safety", () => {
       .toEqual({ model: "", region: "" });
     expect(detectedFirmwareIdentity({ model: "SM-S931B", region: "EU" }))
       .toEqual({ model: "SM-S931B", region: "" });
+  });
+});
+
+describe("firmware bootloader matching", () => {
+  const build = "S931U1UESACZE1";
+
+  it("matches the complete first or fourth version field after normalization", () => {
+    expect(firmwareMatchesBootloader(`${build}/CSC/MODEM`, build)).toBe(true);
+    expect(firmwareMatchesBootloader(`PDA/CSC/MODEM/ ${build} `, build.toLowerCase())).toBe(true);
+  });
+
+  it("ignores prefixes, suffixes, CSC, modem, and missing device versions", () => {
+    expect(firmwareMatchesBootloader(`${build}X/CSC/MODEM/X${build}`, build)).toBe(false);
+    expect(firmwareMatchesBootloader(`PDA/${build}/${build}/OTHER`, build)).toBe(false);
+    expect(firmwareMatchesBootloader(`${build}/CSC/MODEM`, null)).toBe(false);
+    expect(firmwareMatchesBootloader("PDA/CSC/MODEM/", "  ")).toBe(false);
   });
 });
 

@@ -1950,6 +1950,15 @@ input:focus {
   white-space: nowrap;
 }
 
+.bootloader-match {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--ok);
+  font-size: var(--hint-size);
+}
+
 .firmware-badge {
   width: fit-content;
   padding: 5px 8px;

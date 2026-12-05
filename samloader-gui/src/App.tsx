@@ -367,6 +367,13 @@ export const firmwareIdentityMatches = (
 const MODEL_PATTERN = /^[A-Z0-9_.-]{2,48}$/;
 const CSC_PATTERN = /^[A-Z0-9]{3}$/;
 
+export function firmwareMatchesBootloader(version: string, reportedBootloader: string | null) {
+  const target = reportedBootloader?.trim().toUpperCase();
+  if (!target) return false;
+  const [pda, , , bootloader] = version.toUpperCase().split("/");
+  return pda.trim() === target || bootloader?.trim() === target;
+}
+
 export function detectedFirmwareIdentity(device: Pick<DownloadModeIdentity, "model" | "region">) {
   const model = device.model?.trim().toUpperCase() ?? "";
   const region = device.region?.trim().toUpperCase() ?? "";
@@ -1447,7 +1454,14 @@ export function App() {
                         <thead><tr className="firmware-table-head"><th scope="col">Version</th><th scope="col">Channel</th><th scope="col"><span className="sr-only">Action</span></th></tr></thead>
                         <tbody>{visibleFirmwareRows.map((row) => (
                           <tr className="firmware-row" key={`${row.kind}-${row.version}`}>
-                            <td><code title={row.version}>{row.version}</code></td>
+                            <td>
+                              <code title={row.version}>{row.version}</code>
+                              {deviceConnected && firmwareMatchesBootloader(row.version, bootloaderVersion) && (
+                                <span className="bootloader-match" title={`Reported bootloader: ${bootloaderVersion}`}>
+                                  <CheckCircle aria-hidden="true" /> Bootloader match
+                                </span>
+                              )}
+                            </td>
                             <td><span className={`firmware-badge ${row.kind}`}>{row.kind === "latest" ? "Latest stable" : row.kind}</span></td>
                             <td><button className="ghost" disabled={operationLocked || Boolean(preparingVersion)} onClick={() => prepareDownload(row)}>
                               {preparingVersion === row.version ? <ArrowsClockwise className="spin" /> : <DownloadSimple />} {preparingVersion === row.version ? "Checking..." : "Download"}
