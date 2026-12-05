@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "samloader"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "cfg-if",
  "clap",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-fus"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "aes",
  "ecb",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-gui"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "dirs",
  "fast-md5",
@@ -3929,7 +3929,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-odin"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "binrw",
  "fast-md5",
@@ -3944,7 +3944,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-pit"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "binrw",
  "modular-bitfield",

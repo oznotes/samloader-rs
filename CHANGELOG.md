@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.6
+
+- After you read a phone in Download Mode, Firmware Explorer marks matching
+  builds with **Bootloader match**. It checks the PDA and bootloader fields
+  against the version the phone reported.
+- Verify shows bytes hashed for each `.tar.md5` package. Each file gets its
+  own pass or fail result as soon as it finishes. The CLI's `verify-md5`
+  command also shows progress.
+- Package verification handles Windows and Unix line endings and checksum
+  footers without a final newline, both inside firmware ZIPs and in Verify.
+
 ## 2.0.5
 
 - Firmware Explorer now reads the model, sales code, and available bootloader
