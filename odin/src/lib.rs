@@ -22,7 +22,7 @@ mod odin;
 mod packets;
 mod usb;
 
-pub use error::OdinError;
+pub use error::{LokeError, OdinError};
 pub use firmware::{
     FirmwareFile, FirmwareInfo, FirmwareLz4File, Lz4FrameHeader, validate_firmware_plan,
     validate_lz4_frame, verify_md5_footer,

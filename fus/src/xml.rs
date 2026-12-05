@@ -118,6 +118,18 @@ pub(crate) fn parse_version_xml(xml: &str) -> Option<VersionInfo> {
     })
 }
 
+pub(crate) fn is_s3_not_found_xml(xml: &str) -> bool {
+    Document::parse(xml).ok().is_some_and(|doc| {
+        let root = doc.root_element();
+        root.has_tag_name("Error")
+            && root
+                .children()
+                .find(|n| n.has_tag_name("Code"))
+                .and_then(|n| n.text())
+                .is_some_and(|code| matches!(code.trim(), "AccessDenied" | "NoSuchKey"))
+    })
+}
+
 pub(crate) fn binary_inform_req_xml(model: &str, region: &str, fw: &str, nonce: &str) -> String {
     let logic_check = escape_xml_text(&get_logic_check(fw, nonce));
     let fw = escape_xml_text(fw);
@@ -262,19 +274,36 @@ impl BinaryInform {
         let fw_ver = kv
             .remove("BINARY_SW_VERSION")
             .or_else(|| kv.remove("LATEST_FW_VERSION"))?;
-        let logic_val = kv
-            .remove("LOGIC_VALUE_FACTORY")
-            .or_else(|| kv.remove("LOGIC_VALUE_HOME"))?;
-        let key = get_logic_check(&fw_ver, &logic_val);
+        let filename = kv.remove("BINARY_NAME")?;
+        let region = kv
+            .remove("BINARY_LOCAL_CODE")
+            .or_else(|| kv.remove("DEVICE_LOCAL_CODE"))?;
+        let key_input = if filename
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("enc2"))
+        {
+            let model = kv
+                .get("BINARY_MODEL_NAME")
+                .or_else(|| kv.get("DEVICE_MODEL_NAME"))
+                .map(String::as_str)
+                .or_else(|| filename.split_once('_').map(|(model, _)| model))
+                .filter(|model| !model.is_empty())?;
+            format!("{region}:{model}:{fw_ver}")
+        } else {
+            let logic_val = kv
+                .remove("LOGIC_VALUE_FACTORY")
+                .or_else(|| kv.remove("LOGIC_VALUE_HOME"))?;
+            get_logic_check(&fw_ver, &logic_val)
+        };
 
         Some(Self {
             version: fw_ver,
-            filename: kv.remove("BINARY_NAME")?,
+            filename,
             path: kv.remove("MODEL_PATH")?,
             size: kv.remove("BINARY_BYTE_SIZE")?.parse().ok()?,
-            key: fast_md5::digest(key.as_bytes()).to_vec(),
+            key: fast_md5::digest(key_input.as_bytes()).to_vec(),
             model_type: kv.remove("DEVICE_MODEL_TYPE")?,
-            region: kv.remove("BINARY_LOCAL_CODE")?,
+            region,
         })
     }
 }
@@ -367,6 +396,34 @@ pub(crate) fn parse_history_xml(xml: &str) -> Option<VersionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_firmware_uses_model_region_and_version_key() {
+        let xml = r#"<FUSMsg><FUSBody><Results><Status>S00</Status></Results><Put>
+            <BINARY_NAME><Data>GT-I9305_XSP_fac.zip.enc2</Data></BINARY_NAME>
+            <BINARY_BYTE_SIZE><Data>1029656336</Data></BINARY_BYTE_SIZE>
+            <DEVICE_LOCAL_CODE><Data>XSP</Data></DEVICE_LOCAL_CODE>
+            <BINARY_SW_VERSION><Data>PDA/CSC/MODEM/PDA</Data></BINARY_SW_VERSION>
+            <DEVICE_MODEL_TYPE><Data>9</Data></DEVICE_MODEL_TYPE>
+            <MODEL_PATH><Data>/neofus/9/</Data></MODEL_PATH>
+            <LOGIC_VALUE_FACTORY><Data></Data></LOGIC_VALUE_FACTORY>
+            </Put></FUSBody></FUSMsg>"#;
+        let info = BinaryInform::parse(xml).unwrap();
+        assert_eq!(
+            info.key,
+            fast_md5::digest(b"XSP:GT-I9305:PDA/CSC/MODEM/PDA")
+        );
+
+        let with_model = xml.replace(
+            "<Put>",
+            "<Put><BINARY_MODEL_NAME><Data>GT-I9305T</Data></BINARY_MODEL_NAME>",
+        );
+        let info = BinaryInform::parse(&with_model).unwrap();
+        assert_eq!(
+            info.key,
+            fast_md5::digest(b"XSP:GT-I9305T:PDA/CSC/MODEM/PDA")
+        );
+    }
 
     #[test]
     fn test_parse_version_xml() {

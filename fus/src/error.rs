@@ -27,6 +27,29 @@ pub enum Error {
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
 
+    /// No firmware is available for the requested model and region.
+    #[error(
+        "No firmware found for {model} ({region}). Check the model number and region/CSC code."
+    )]
+    FirmwareNotFound {
+        /// Requested device model.
+        model: String,
+        /// Requested region or CSC code.
+        region: String,
+    },
+
+    /// Both firmware discovery endpoints failed, including an HTTP or
+    /// transport error contacting the history service.
+    #[error(
+        "Firmware history request failed ({history}). Version catalogue request failed ({version})."
+    )]
+    HistoryUnavailable {
+        /// Error from the SmartHistory request.
+        history: Box<Error>,
+        /// Error from the version.xml fallback.
+        version: Box<Error>,
+    },
+
     /// The download server returned an HTTP status that did not satisfy the
     /// request. `retryable` distinguishes transient server throttling/outages
     /// from permanent authorization, range, and client errors.

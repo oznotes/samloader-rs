@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::error::OdinError;
+use crate::error::{LokeError, OdinError};
 use crate::packets;
 use crate::packets::{InboundPacket, PitDataPacket, RequestPacket};
 use crate::usb::UsbTransfer;
-use samloader_pit::{BinaryType, PitEntry};
+use samloader_pit::PitEntry;
 use std::time::Duration;
 
 /// Driver and session manager coordinating the Samsung Odin/Loke flashing protocol.
@@ -94,9 +94,12 @@ impl OdinManager {
         // can always make a best-effort attempt to close it.
         self.session_active = true;
         let packet = RequestPacket::begin_session();
-        let session_response = self
-            .request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::BeginSessionFailed)?;
+        let session_response = self.request_and_response(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::BeginSessionFailed,
+        )?;
 
         self.bootloader_protocol_version = if session_response == 0 {
             1
@@ -114,13 +117,12 @@ impl OdinManager {
             self.file_transfer_sequence_max_length = 30;
 
             let packet = RequestPacket::file_part_size(self.file_transfer_packet_size as u32);
-            let value = self
-                .request_and_response(&packet, EmptySendKind::After, 3000)
-                .map_err(|_| OdinError::FilePartSizeSendFailed)?;
-
-            if value != 0 {
-                return Err(OdinError::UnexpectedFilePartSizeResponse(value));
-            }
+            self.request_ok(
+                &packet,
+                EmptySendKind::After,
+                3000,
+                OdinError::FilePartSizeSendFailed,
+            )?;
         }
 
         println!("Session begun.\n");
@@ -135,10 +137,12 @@ impl OdinManager {
         // from Drop. The packet below is the single best-effort cleanup attempt.
         self.session_active = false;
         let packet = RequestPacket::end_session();
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::EndSessionSendFailed)?;
-
-        Ok(())
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::EndSessionSendFailed,
+        )
     }
 
     /// Reboots the device normally out of Download Mode.
@@ -156,7 +160,8 @@ impl OdinManager {
         // We do a fire-and-forget send with no retries and a short timeout.
         let _ = self.usb.send_data(&packet.pack(), 500, false);
 
-        // This is required for some devices e.g. A55.
+        // Some devices need the trailing empty write (S10) or read (A55).
+        self.usb.send_data(&[], 100, false);
         self.receive_empty(100);
 
         Ok(())
@@ -241,11 +246,13 @@ impl OdinManager {
         Ok(parsed)
     }
 
-    fn receive_packet<T: InboundPacket + std::fmt::Debug>(
-        &mut self,
-        timeout: i32,
-    ) -> Result<T, OdinError> {
-        self.receive_packet_with_size::<T>(T::SIZE, timeout)
+    fn receive_response(&mut self, timeout: i32) -> Result<packets::Response, OdinError> {
+        let response =
+            self.receive_packet_with_size::<packets::Response>(packets::Response::SIZE, timeout)?;
+        if response.response_type == packets::RESPONSE_TYPE_FAIL || (response.value as i32) < 0 {
+            return Err(LokeError::from_status(response.value as i32).into());
+        }
+        Ok(response)
     }
 
     fn request_and_response(
@@ -253,11 +260,17 @@ impl OdinManager {
         packet: &RequestPacket,
         empty_send_kind: EmptySendKind,
         timeout: i32,
+        transport_error: OdinError,
     ) -> Result<u32, OdinError> {
-        self.send_packet(packet, empty_send_kind, timeout)
-            .map_err(|_| OdinError::SendPacketFailed)?;
-
-        let response = self.receive_packet::<packets::Response>(timeout)?;
+        if self.send_packet(packet, empty_send_kind, timeout).is_err() {
+            return Err(transport_error);
+        }
+        let response = self
+            .receive_response(timeout)
+            .map_err(|error| match error {
+                OdinError::Loke(_) => error,
+                _ => transport_error,
+            })?;
         let expected_type = packet.expected_response_type();
 
         if response.response_type != expected_type {
@@ -270,28 +283,52 @@ impl OdinManager {
         Ok(response.value)
     }
 
+    fn request_ok(
+        &mut self,
+        packet: &RequestPacket,
+        empty_send_kind: EmptySendKind,
+        timeout: i32,
+        transport_error: OdinError,
+    ) -> Result<(), OdinError> {
+        let value = self.request_and_response(packet, empty_send_kind, timeout, transport_error)?;
+        if value != 0 {
+            return Err(LokeError::from_status(value as i32).into());
+        }
+        Ok(())
+    }
+
     /// Flashes/uploads raw PIT data to the device.
     pub fn send_pit_data(&mut self, pit_buffer: &[u8]) -> Result<(), OdinError> {
         let pit_buffer_size = pit_buffer.len() as u32;
 
         // Start file transfer
         let packet = RequestPacket::pit_file_flash();
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::PitFileTransferInitFailed)?;
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::PitFileTransferInitFailed,
+        )?;
 
         // Transfer file size
         let packet = RequestPacket::flash_part_pit_file(pit_buffer_size);
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::PitFilePartInfoSendFailed)?;
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::PitFilePartInfoSendFailed,
+        )?;
 
         // Flash pit file
         let packet = packets::FilePartPacket::new(pit_buffer, pit_buffer_size);
         self.send_packet(&packet, EmptySendKind::After, 3000)
             .map_err(|_| OdinError::SendPacketFailed)?;
 
-        let response = self.receive_packet::<packets::Response>(3000)?;
+        let response = self.receive_response(3000)?;
 
-        if response.response_type != packets::RESPONSE_TYPE_PIT_FILE {
+        if response.response_type != packets::RESPONSE_TYPE_PIT_FILE
+            && response.response_type != packets::RESPONSE_TYPE_SEND_FILE_PART
+        {
             return Err(OdinError::ResponseTypeMismatch {
                 expected: packets::RESPONSE_TYPE_PIT_FILE,
                 received: response.response_type,
@@ -300,10 +337,12 @@ impl OdinManager {
 
         // End pit file transfer
         let packet = RequestPacket::end_pit_file_transfer(pit_buffer_size);
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::PitFileTransferEndSendFailed)?;
-
-        Ok(())
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::PitFileTransferEndSendFailed,
+        )
     }
 
     /// Downloads/dumps the active Partition Information Table (PIT) file from the device.
@@ -311,9 +350,12 @@ impl OdinManager {
         println!("Downloading device's PIT file...");
 
         let packet = RequestPacket::pit_file_dump();
-        let file_size = self
-            .request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::PitFileSizeReceiveFailed)? as usize;
+        let file_size = self.request_and_response(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::PitFileSizeReceiveFailed,
+        )? as usize;
 
         let transfer_count = file_size.div_ceil(PitDataPacket::SIZE);
         let mut buffer = Vec::with_capacity(file_size);
@@ -337,8 +379,12 @@ impl OdinManager {
 
         // End file transfer
         let packet = RequestPacket::pit_file_end();
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::PitFileEndSendFailed)?;
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::PitFileEndSendFailed,
+        )?;
 
         println!("PIT file download successful.\n");
         Ok(buffer)
@@ -383,8 +429,12 @@ impl OdinManager {
         F: FnMut(u64),
     {
         let packet = RequestPacket::file_transfer_flash();
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::FileTransferInitFailed)?;
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::FileTransferInitFailed,
+        )?;
 
         let mut sequences = sequences.peekable();
         while let Some(sequence_data) = sequences.next() {
@@ -392,18 +442,13 @@ impl OdinManager {
             let start_packet = RequestPacket::flash_part_file_transfer(sequence_data.len() as u32);
 
             let is_last_sequence = sequences.peek().is_none();
-            let end_packet = match pit_entry.binary_type {
-                BinaryType::ApplicationProcessor => RequestPacket::end_phone_file_transfer(
-                    sequence_data.len() as u32,
-                    pit_entry,
-                    is_last_sequence,
-                ),
-                BinaryType::CommunicationProcessor => RequestPacket::end_modem_file_transfer(
-                    sequence_data.len() as u32,
-                    pit_entry,
-                    is_last_sequence,
-                ),
-            };
+            let end_packet = RequestPacket::end_file_transfer(
+                sequence_data.len() as u32,
+                pit_entry,
+                is_last_sequence,
+                false,
+                self.bootloader_protocol_version,
+            );
 
             self.send_one_sequence(
                 &start_packet,
@@ -457,38 +502,40 @@ impl OdinManager {
     where
         F: FnMut(u64),
     {
-        info.validate()
+        let can_send_compressed = info
+            .validate_for_compressed_transfer()
             .map_err(|error| OdinError::ParseError(format!("LZ4 preflight failed: {error}")))?;
 
-        if !self.lz4_supported || info.header.block_max_size != 1024 * 1024 {
+        if !self.lz4_supported || !can_send_compressed {
             let sequences = info.decompressed_sequences(self.file_transfer_sequence_max_bytes());
             return self.send_raw_sequences_with_progress(sequences, info.pit_entry, progress);
         }
 
         let packet = RequestPacket::lz4_file_transfer_flash();
-        self.request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::FileTransferInitFailed)?;
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::FileTransferInitFailed,
+        )?;
 
         let sequences = info.sequences(self.file_transfer_sequence_max_bytes());
 
         let mut sequences = sequences.peekable();
         while let Some((decompressed_size, sequence_data)) = sequences.next() {
-            let start_packet =
-                RequestPacket::flash_lz4_part_file_transfer(sequence_data.len() as u32);
+            let start_packet = RequestPacket::flash_lz4_part_file_transfer(
+                sequence_data.len() as u32,
+                decompressed_size as u32,
+            );
 
             let is_last_sequence = sequences.peek().is_none();
-            let end_packet = match info.pit_entry.binary_type {
-                BinaryType::ApplicationProcessor => RequestPacket::end_lz4_phone_file_transfer(
-                    decompressed_size as u32,
-                    info.pit_entry,
-                    is_last_sequence,
-                ),
-                BinaryType::CommunicationProcessor => RequestPacket::end_lz4_modem_file_transfer(
-                    decompressed_size as u32,
-                    info.pit_entry,
-                    is_last_sequence,
-                ),
-            };
+            let end_packet = RequestPacket::end_file_transfer(
+                decompressed_size as u32,
+                info.pit_entry,
+                is_last_sequence,
+                true,
+                self.bootloader_protocol_version,
+            );
 
             self.send_one_sequence(
                 &start_packet,
@@ -510,8 +557,12 @@ impl OdinManager {
         progress_total_bytes: u64,
         progress: &mut impl FnMut(u64),
     ) -> Result<(), OdinError> {
-        self.request_and_response(start_packet, EmptySendKind::BeforeAndAfter, 3000)
-            .map_err(|_| OdinError::FileTransferSequenceBeginFailed)?;
+        self.request_ok(
+            start_packet,
+            EmptySendKind::BeforeAndAfter,
+            3000,
+            OdinError::FileTransferSequenceBeginFailed,
+        )?;
 
         let mut sequence_wire_bytes = 0_u64;
         let mut sequence_progress_bytes = 0_u64;
@@ -541,9 +592,8 @@ impl OdinManager {
                     continue;
                 }
 
-                match self
-                    .receive_packet::<packets::Response>(self.file_transfer_sequence_timeout as i32)
-                {
+                match self.receive_response(self.file_transfer_sequence_timeout as i32) {
+                    Err(error @ OdinError::Loke(_)) => return Err(error),
                     Ok(response)
                         if response.response_type == packets::RESPONSE_TYPE_SEND_FILE_PART =>
                     {
@@ -583,29 +633,24 @@ impl OdinManager {
             progress(remaining);
         }
 
-        self.request_and_response(
+        self.request_ok(
             end_packet,
             EmptySendKind::BeforeAndAfter,
             self.file_transfer_sequence_timeout as i32,
+            OdinError::FileTransferSequenceEndFailed,
         )
-        .map_err(|_| OdinError::FileTransferSequenceEndFailed)?;
-
-        Ok(())
     }
 
     /// Sets the total expected session bytes to be flashed, allowing the device
     /// to update its progress indicator.
     pub fn set_total_bytes(&mut self, total_bytes: u64) -> Result<(), OdinError> {
         let packet = RequestPacket::total_bytes(total_bytes);
-        let value = self
-            .request_and_response(&packet, EmptySendKind::After, 3000)
-            .map_err(|_| OdinError::TotalBytesSendFailed)?;
-
-        if value != 0 {
-            return Err(OdinError::UnexpectedTotalBytesResponse(value));
-        }
-
-        Ok(())
+        self.request_ok(
+            &packet,
+            EmptySendKind::After,
+            3000,
+            OdinError::TotalBytesSendFailed,
+        )
     }
 }
 
@@ -673,6 +718,86 @@ mod tests {
 
     struct CountingBackend {
         send_count: Arc<AtomicUsize>,
+    }
+
+    // Each read consumes exactly one reply. Reading after a terminal device
+    // error fails the test, including a retry of a rejected firmware chunk.
+    struct ScriptedReplies(std::collections::VecDeque<(u32, i32)>);
+
+    impl UsbTransfer for ScriptedReplies {
+        fn reset(&mut self) {}
+
+        fn send_data(&mut self, _: &[u8], _: i32, _: bool) -> bool {
+            true
+        }
+
+        fn receive_data(&mut self, data: &mut [u8], _: i32, _: bool) -> i32 {
+            let (kind, value) = self.0.pop_front().expect("unexpected protocol read");
+            data[..4].copy_from_slice(&kind.to_le_bytes());
+            data[4..].copy_from_slice(&value.to_le_bytes());
+            8
+        }
+    }
+
+    fn manager_with_replies(replies: &[(u32, i32)]) -> OdinManager {
+        OdinManager::new(
+            Box::new(ScriptedReplies(replies.iter().copied().collect())),
+            false,
+        )
+    }
+
+    #[test]
+    fn firmware_transfer_stops_on_chunk_rejection_or_failed_commit() {
+        use packets::{
+            RESPONSE_TYPE_FAIL, RESPONSE_TYPE_FILE_TRANSFER as CONTROL,
+            RESPONSE_TYPE_SEND_FILE_PART as CHUNK,
+        };
+        let pit = PitData::new(include_bytes!("../../test-data/Q7MQ_EUR_OPENX.pit")).unwrap();
+        for (replies, expected) in [
+            (
+                vec![(CONTROL, 0), (CONTROL, 0), (RESPONSE_TYPE_FAIL, -5)],
+                LokeError::AuthFailure,
+            ),
+            (
+                vec![(CONTROL, 0), (CONTROL, 0), (CHUNK, -4)],
+                LokeError::WriteFailure,
+            ),
+            (
+                vec![(CONTROL, 0), (CONTROL, 0), (CHUNK, 0), (CONTROL, 5)],
+                LokeError::PartitionSizeExceeded,
+            ),
+        ] {
+            let error = manager_with_replies(&replies)
+                .send_raw_sequences(std::iter::once([0_u8; 1]), &pit.entries[0])
+                .unwrap_err();
+            assert!(matches!(error, OdinError::Loke(actual) if actual == expected));
+        }
+    }
+
+    #[test]
+    fn pit_upload_accepts_both_acknowledgments_and_reports_device_errors() {
+        use packets::{RESPONSE_TYPE_PIT_FILE as PIT, RESPONSE_TYPE_SEND_FILE_PART as CHUNK};
+        for kind in [PIT, CHUNK] {
+            manager_with_replies(&[(PIT, 0), (PIT, 0), (kind, 0), (PIT, 0)])
+                .send_pit_data(&[0_u8; 16])
+                .unwrap();
+            assert!(matches!(
+                manager_with_replies(&[(PIT, 0), (PIT, 0), (kind, -2)]).send_pit_data(&[0_u8; 16]),
+                Err(OdinError::Loke(LokeError::WriteProtection))
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_pit_size_and_end_session_are_reported() {
+        assert!(matches!(
+            manager_with_replies(&[(packets::RESPONSE_TYPE_PIT_FILE, -1)]).download_pit_file(),
+            Err(OdinError::Loke(LokeError::General(-1)))
+        ));
+        assert!(matches!(
+            manager_with_replies(&[(packets::RESPONSE_TYPE_END_SESSION, 14)]).end_session(),
+            Err(OdinError::Loke(LokeError::PartitionNotFound))
+        ));
     }
 
     impl UsbTransfer for CountingBackend {

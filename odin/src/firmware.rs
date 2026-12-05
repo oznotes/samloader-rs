@@ -16,7 +16,7 @@ use fast_md5::Md5;
 use lz4_flex::frame::FrameDecoder;
 use memmap2::Mmap;
 use samloader_pit::PitEntry;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 
 // This is asserted by Lz4FrameHeader so the header size is always 15
 const LZ4_HEADER_SIZE: usize = 15;
@@ -201,6 +201,10 @@ impl Lz4FrameHeader {
 /// and rejects trailing bytes. This is intended as a preflight check before any
 /// firmware bytes are sent to a device.
 pub fn validate_lz4_frame(frame: &[u8]) -> Result<Lz4FrameHeader, String> {
+    inspect_lz4_frame(frame).map(|(header, _)| header)
+}
+
+fn inspect_lz4_frame(frame: &[u8]) -> Result<(Lz4FrameHeader, bool), String> {
     let header = Lz4FrameHeader::parse(frame)
         .map_err(|error| format!("Invalid LZ4 frame header: {error}"))?;
     if header.content_size == 0 {
@@ -210,18 +214,26 @@ pub fn validate_lz4_frame(frame: &[u8]) -> Result<Lz4FrameHeader, String> {
     validate_lz4_frame_structure(frame, &header)?;
 
     let mut decoder = FrameDecoder::new(frame);
-    let mut buffer = [0_u8; 128 * 1024];
     let mut decompressed_size = 0_u64;
+    let mut can_send_compressed = header.block_max_size == 1024 * 1024;
     loop {
+        // FrameDecoder exposes one decoded block per fill_buf/consume pair.
         let bytes_read = decoder
-            .read(&mut buffer)
-            .map_err(|error| format!("LZ4 decompression failed: {error}"))?;
+            .fill_buf()
+            .map_err(|error| format!("LZ4 decompression failed: {error}"))?
+            .len();
         if bytes_read == 0 {
             break;
         }
         decompressed_size = decompressed_size
             .checked_add(bytes_read as u64)
             .ok_or_else(|| "LZ4 decompressed size overflowed u64".to_string())?;
+        // The compressed transfer groups 1 MiB blocks to compute the announced
+        // sequence length. A short interior block needs the raw transfer path.
+        if bytes_read as u64 != header.block_max_size && decompressed_size < header.content_size {
+            can_send_compressed = false;
+        }
+        decoder.consume(bytes_read);
     }
 
     if decompressed_size != header.content_size {
@@ -231,7 +243,7 @@ pub fn validate_lz4_frame(frame: &[u8]) -> Result<Lz4FrameHeader, String> {
         ));
     }
 
-    Ok(header)
+    Ok((header, can_send_compressed))
 }
 
 fn validate_lz4_frame_structure(frame: &[u8], header: &Lz4FrameHeader) -> Result<(), String> {
@@ -330,13 +342,17 @@ impl<'a> FirmwareLz4File<'a> {
     /// Validates the complete LZ4 payload and confirms that its header matches
     /// the metadata stored with this firmware file.
     pub fn validate(&self) -> Result<(), String> {
-        let validated_header = validate_lz4_frame(&self.file)?;
+        self.validate_for_compressed_transfer().map(|_| ())
+    }
+
+    pub(crate) fn validate_for_compressed_transfer(&self) -> Result<bool, String> {
+        let (validated_header, can_send_compressed) = inspect_lz4_frame(&self.file)?;
         if validated_header.content_size != self.header.content_size
             || validated_header.block_max_size != self.header.block_max_size
         {
             return Err("LZ4 firmware metadata does not match the mapped frame header".to_string());
         }
-        Ok(())
+        Ok(can_send_compressed)
     }
 
     pub(crate) fn sequences(&self, sequence_max_bytes: usize) -> Lz4SequenceIterator<'_> {
@@ -501,10 +517,25 @@ mod tests {
         let payload = vec![0x5a; 2 * 1024 * 1024 + 17];
         let frame = encode_frame(&payload, true);
 
-        let header = validate_lz4_frame(&frame).unwrap();
+        let (header, can_send_compressed) = super::inspect_lz4_frame(&frame).unwrap();
 
+        assert!(can_send_compressed);
         assert_eq!(header.content_size, payload.len() as u64);
         assert_eq!(header.block_max_size, 1024 * 1024);
+    }
+
+    #[test]
+    fn short_interior_lz4_block_uses_raw_transfer_lengths() {
+        let frame_info = FrameInfo::new()
+            .block_size(BlockSize::Max1MB)
+            .content_size(Some(6));
+        let mut encoder = FrameEncoder::with_frame_info(frame_info, Vec::new());
+        encoder.write_all(b"abc").unwrap();
+        encoder.flush().unwrap();
+        encoder.write_all(b"def").unwrap();
+        let frame = encoder.finish().unwrap();
+        let (_, can_send_compressed) = super::inspect_lz4_frame(&frame).unwrap();
+        assert!(!can_send_compressed);
     }
 
     #[test]

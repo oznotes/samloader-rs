@@ -22,6 +22,7 @@ pub(crate) const RESPONSE_TYPE_SESSION_SETUP: u32 = 0x64;
 pub(crate) const RESPONSE_TYPE_PIT_FILE: u32 = 0x65;
 pub(crate) const RESPONSE_TYPE_FILE_TRANSFER: u32 = 0x66;
 pub(crate) const RESPONSE_TYPE_END_SESSION: u32 = 0x67;
+pub(crate) const RESPONSE_TYPE_FAIL: u32 = u32::MAX;
 
 pub(crate) trait OutboundPacket {
     fn pack(&self) -> Vec<u8>;
@@ -91,7 +92,10 @@ pub(crate) enum FileTransferRequest {
     #[brw(magic = 5u32)]
     Lz4Flash,
     #[brw(magic = 6u32)]
-    Lz4Part { sequence_byte_count: u32 },
+    Lz4Part {
+        compressed_size: u32,
+        uncompressed_size: u32,
+    },
     #[brw(magic = 7u32)]
     Lz4End(FileTransferEnd),
 }
@@ -100,7 +104,7 @@ pub(crate) enum FileTransferRequest {
 #[brw(little)]
 pub(crate) enum FileTransferEnd {
     #[brw(magic = 0u32)]
-    Phone {
+    Unified {
         sequence_byte_count: u32,
         binary_type: BinaryType,
         device_type: DeviceType,
@@ -108,11 +112,13 @@ pub(crate) enum FileTransferEnd {
         is_last_sequence: u32,
     },
     #[brw(magic = 1u32)]
-    Modem {
+    LegacyModem {
         sequence_byte_count: u32,
         binary_type: BinaryType,
         device_type: DeviceType,
         is_last_sequence: u32,
+        reserved: u32,
+        partition_identifier: u32,
     },
 }
 
@@ -182,68 +188,52 @@ impl RequestPacket {
         })
     }
 
-    pub(crate) fn end_modem_file_transfer(
-        sequence_byte_count: u32,
-        pit_entry: &PitEntry,
-        is_last_sequence: bool,
-    ) -> RequestPacket {
-        RequestPacket::FileTransfer(FileTransferRequest::End(FileTransferEnd::Modem {
-            sequence_byte_count,
-            binary_type: pit_entry.binary_type,
-            device_type: pit_entry.device_type,
-            is_last_sequence: if is_last_sequence { 1 } else { 0 },
-        }))
-    }
-
-    pub(crate) fn end_phone_file_transfer(
-        sequence_byte_count: u32,
-        pit_entry: &PitEntry,
-        is_last_sequence: bool,
-    ) -> RequestPacket {
-        RequestPacket::FileTransfer(FileTransferRequest::End(FileTransferEnd::Phone {
-            sequence_byte_count,
-            binary_type: pit_entry.binary_type,
-            device_type: pit_entry.device_type,
-            partition_identifier: pit_entry.identifier,
-            is_last_sequence: if is_last_sequence { 1 } else { 0 },
-        }))
-    }
-
     pub(crate) fn lz4_file_transfer_flash() -> RequestPacket {
         RequestPacket::FileTransfer(FileTransferRequest::Lz4Flash)
     }
 
-    pub(crate) fn flash_lz4_part_file_transfer(sequence_byte_count: u32) -> RequestPacket {
+    pub(crate) fn flash_lz4_part_file_transfer(
+        compressed_size: u32,
+        uncompressed_size: u32,
+    ) -> RequestPacket {
         RequestPacket::FileTransfer(FileTransferRequest::Lz4Part {
-            sequence_byte_count,
+            compressed_size,
+            uncompressed_size,
         })
     }
 
-    pub(crate) fn end_lz4_modem_file_transfer(
+    pub(crate) fn end_file_transfer(
         sequence_byte_count: u32,
         pit_entry: &PitEntry,
         is_last_sequence: bool,
+        compressed: bool,
+        protocol_version: u32,
     ) -> RequestPacket {
-        RequestPacket::FileTransfer(FileTransferRequest::Lz4End(FileTransferEnd::Modem {
-            sequence_byte_count,
-            binary_type: pit_entry.binary_type,
-            device_type: pit_entry.device_type,
-            is_last_sequence: if is_last_sequence { 1 } else { 0 },
-        }))
-    }
-
-    pub(crate) fn end_lz4_phone_file_transfer(
-        sequence_byte_count: u32,
-        pit_entry: &PitEntry,
-        is_last_sequence: bool,
-    ) -> RequestPacket {
-        RequestPacket::FileTransfer(FileTransferRequest::Lz4End(FileTransferEnd::Phone {
-            sequence_byte_count,
-            binary_type: pit_entry.binary_type,
-            device_type: pit_entry.device_type,
-            partition_identifier: pit_entry.identifier,
-            is_last_sequence: if is_last_sequence { 1 } else { 0 },
-        }))
+        let is_last_sequence = u32::from(is_last_sequence);
+        let end =
+            if protocol_version >= 3 || pit_entry.binary_type == BinaryType::ApplicationProcessor {
+                FileTransferEnd::Unified {
+                    sequence_byte_count,
+                    binary_type: pit_entry.binary_type,
+                    device_type: pit_entry.device_type,
+                    partition_identifier: pit_entry.identifier,
+                    is_last_sequence,
+                }
+            } else {
+                FileTransferEnd::LegacyModem {
+                    sequence_byte_count,
+                    binary_type: pit_entry.binary_type,
+                    device_type: pit_entry.device_type,
+                    is_last_sequence,
+                    reserved: 0,
+                    partition_identifier: pit_entry.identifier,
+                }
+            };
+        Self::FileTransfer(if compressed {
+            FileTransferRequest::Lz4End(end)
+        } else {
+            FileTransferRequest::End(end)
+        })
     }
 
     pub(crate) fn expected_response_type(&self) -> u32 {
@@ -336,5 +326,49 @@ impl InboundPacket for Response {
         }
         let mut reader = Cursor::new(buffer);
         Self::read_le(&mut reader).map_err(|_| "Failed to unpack packet".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use samloader_pit::PitData;
+
+    fn assert_wire_words(packet: RequestPacket, words: &[u32]) {
+        let mut expected: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        expected.resize(1024, 0);
+        assert_eq!(packet.pack(), expected);
+    }
+
+    #[test]
+    fn modem_commit_layout_changes_at_protocol_three_for_raw_and_lz4() {
+        let mut pit = PitData::new(include_bytes!("../../test-data/Q7MQ_EUR_OPENX.pit")).unwrap();
+        let entry = &mut pit.entries[0];
+        entry.binary_type = BinaryType::CommunicationProcessor;
+        entry.device_type = DeviceType::UFS;
+        entry.identifier = 80;
+        for (compressed, subcommand) in [(false, 3), (true, 7)] {
+            assert_wire_words(
+                RequestPacket::end_file_transfer(4096, entry, true, compressed, 2),
+                &[0x66, subcommand, 1, 4096, 1, 8, 1, 0, 80],
+            );
+            assert_wire_words(
+                RequestPacket::end_file_transfer(4096, entry, true, compressed, 3),
+                &[0x66, subcommand, 0, 4096, 1, 8, 80, 1],
+            );
+        }
+        entry.binary_type = BinaryType::ApplicationProcessor;
+        assert_wire_words(
+            RequestPacket::end_file_transfer(4096, entry, false, false, 1),
+            &[0x66, 3, 0, 4096, 0, 8, 80, 0],
+        );
+    }
+
+    #[test]
+    fn lz4_part_announces_compressed_and_uncompressed_sizes() {
+        assert_wire_words(
+            RequestPacket::flash_lz4_part_file_transfer(0x1234, 0x5678),
+            &[0x66, 6, 0x1234, 0x5678],
+        );
     }
 }

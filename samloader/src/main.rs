@@ -23,7 +23,7 @@ mod flash;
 mod fsutil;
 
 use clap::{Arg, ArgAction, Command};
-use samloader_fus::{FusClient, try_fetch_version_xml};
+use samloader_fus::fetch_history;
 use samloader_odin::UsbBackendOption;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -867,23 +867,12 @@ fn main() {
             let region = sub_m.get_one::<String>("region").cloned().unwrap();
             let show_all = sub_m.get_flag("all");
 
-            let history = match FusClient::new() {
-                Ok(client) => client
-                    .try_fetch_history(&model, &region)
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(format!("could not connect to FUS history service: {error}")),
-            };
-            let info = match history {
+            let info = match fetch_history(&model, &region) {
                 Ok(info) => info,
-                Err(history_error) => match try_fetch_version_xml(&model, &region) {
-                    Ok(info) => info,
-                    Err(version_error) => {
-                        print_error!(
-                            "Could not resolve firmware for model {model} and region {region}. History request: {history_error}. Version request: {version_error}"
-                        );
-                        std::process::exit(1);
-                    }
-                },
+                Err(error) => {
+                    print_error!("Could not resolve firmware for {model} / {region}. {error}");
+                    std::process::exit(1);
+                }
             };
 
             if show_all {

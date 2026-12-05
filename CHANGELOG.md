@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.4
+
+- Open or drop a firmware ZIP in Firmware Explorer to see its packages with
+  HOME_CSC selected. You can review the flash before connecting the phone.
+- Downloads start after preflight. Replacing a file and starting a flash each
+  have a single confirmation. Navigation stays available during a transfer.
+- Search firmware history without opening a download session. Older models
+  using Samsung's `.enc2` format can now download and decrypt their firmware.
+  Download speed and ETA follow the recent transfer rate and reset on resume.
+- Report bootloader rejections during flashing, accept the alternate PIT upload
+  acknowledgement, and handle the Galaxy S10 reboot sequence. Modem transfers
+  use the negotiated protocol layout and LZ4 transfers report their expanded size.
+
 ## 2.0.3
 
 This release adds firmware flashing straight from the downloaded ZIP without

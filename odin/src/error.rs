@@ -185,4 +185,85 @@ pub enum OdinError {
     /// An error occurred while parsing structures or headers.
     #[error("{0}")]
     ParseError(String),
+
+    /// A failure reported by the device's LOKE bootloader.
+    #[error(transparent)]
+    Loke(#[from] LokeError),
+}
+
+/// Detailed error status reported by the Samsung LOKE bootloader.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LokeError {
+    /// General failure / operation aborted / buffer overflow (-1 or 0).
+    #[error("LOKE returned general failure (FAIL!) [code: {0}]")]
+    General(i32),
+
+    /// Storage partition is write-protected (-2).
+    #[error("Storage partition is write-protected (FAIL! WP) [code: -2]")]
+    WriteProtection,
+
+    /// Flash block erase failure (-3).
+    #[error("Flash block erase failure (FAIL! Erase) [code: -3]")]
+    EraseFailure,
+
+    /// Flash storage write failure (-4).
+    #[error("Flash storage write failure (FAIL! Write) [code: -4]")]
+    WriteFailure,
+
+    /// Cryptographic signature, anti-rollback, or device lock verification failure (-5).
+    #[error("Security or signature verification failure (FAIL! Auth) [code: -5]")]
+    AuthFailure,
+
+    /// Flashed image exceeds partition capacity or size limit (-6).
+    #[error("Image exceeds partition size limit (FAIL! Size) [code: -6]")]
+    SizeLimitExceeded,
+
+    /// Sparse image format error or corrupt ext4 filesystem (-7).
+    #[error("Corrupt filesystem or sparse image format error (FAIL! Ext4) [code: -7]")]
+    Ext4Error,
+
+    /// Binary rejected: partition name is blacklisted (code: 2).
+    #[error("Binary rejected by device: invalid binary name (code: 2)")]
+    InvalidBinary,
+
+    /// Partition table mismatch between PIT and device GPT (code: 3).
+    #[error("Partition table mismatch: PIT and GPT do not match (code: 3)")]
+    PitGptMismatch,
+
+    /// Flashed image exceeds partition boundary (code: 5).
+    #[error("Image size exceeds partition boundary (code: 5)")]
+    PartitionSizeExceeded,
+
+    /// Partition not found in device partition table (code: 14).
+    #[error("Partition not found in device partition table (code: 14)")]
+    PartitionNotFound,
+
+    /// Unsupported storage device type (code: 0x80000000).
+    #[error("Unsupported storage device type (code: 0x80000000)")]
+    UnsupportedDeviceType,
+
+    /// Other failure code returned by LOKE.
+    #[error("LOKE returned error status {0} (FAIL!)")]
+    Other(i32),
+}
+
+impl LokeError {
+    /// Maps a raw 32-bit status code from LOKE into a typed [`LokeError`].
+    pub fn from_status(status_code: i32) -> Self {
+        match status_code {
+            -2 => Self::WriteProtection,
+            -3 => Self::EraseFailure,
+            -4 => Self::WriteFailure,
+            -5 => Self::AuthFailure,
+            -6 => Self::SizeLimitExceeded,
+            -7 => Self::Ext4Error,
+            2 => Self::InvalidBinary,
+            3 => Self::PitGptMismatch,
+            5 => Self::PartitionSizeExceeded,
+            14 => Self::PartitionNotFound,
+            i32::MIN => Self::UnsupportedDeviceType,
+            0 | -1 => Self::General(status_code),
+            other => Self::Other(other),
+        }
+    }
 }

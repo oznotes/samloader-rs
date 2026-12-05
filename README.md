@@ -88,7 +88,10 @@ suggest or accept custom CSC regions; read the model and CSC from one authorized
 ADB device; download with pause/resume/cancel and disk-space preflight; inspect
 PIT data; verify `.tar.md5` packages; and flash from individual packages, an
 official firmware ZIP, or an extracted firmware folder. The equivalent CLI
-command remains visible for review and copying.
+command remains visible for review and copying. If you already have a firmware
+ZIP, drop it on Firmware Explorer or choose **Open firmware ZIP** to review
+its packages. You can do this before connecting the phone. Firmware Explorer
+also supports legacy Samsung `.enc2` downloads.
 
 Use the signed installer for the normal consumer setup. The portable executable
 requires the Microsoft Edge WebView2 runtime, which is normally present on

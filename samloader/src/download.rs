@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use indicatif::{ProgressBar, ProgressStyle};
-use samloader_fus::{DownloadProgress, FusClient, try_fetch_version_xml};
+use samloader_fus::{DownloadProgress, FusClient, fetch_history};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,29 +71,26 @@ impl DownloadProgress for ProgressWrapper<'_> {
 }
 
 pub(crate) fn action_download(args: DownloadArgs) -> i32 {
+    let version = match &args.version {
+        Some(v) => v.clone(),
+        None => match fetch_history(&args.model, &args.region) {
+            Ok(info) => info.latest,
+            Err(error) => {
+                eprintln!(
+                    "ERROR: Could not resolve firmware for {} / {}. {error}",
+                    args.model, args.region
+                );
+                return 1;
+            }
+        },
+    };
+
     let mut client = match FusClient::new() {
         Ok(client) => client,
         Err(error) => {
             eprintln!("ERROR: Could not connect to Samsung FUS: {error}");
             return 1;
         }
-    };
-
-    let version = match &args.version {
-        Some(v) => v.clone(),
-        None => match client.try_fetch_history(&args.model, &args.region) {
-            Ok(info) => info.latest,
-            Err(history_error) => match try_fetch_version_xml(&args.model, &args.region) {
-                Ok(info) => info.latest,
-                Err(version_error) => {
-                    eprintln!(
-                        "ERROR: Could not resolve firmware for model {} and region {}. History request: {history_error}. Version request: {version_error}",
-                        args.model, args.region
-                    );
-                    return 1;
-                }
-            },
-        },
     };
 
     if let Err(error) = client.try_fetch_binary_info(&args.model, &args.region, &version) {
@@ -176,11 +173,7 @@ pub(crate) fn action_download(args: DownloadArgs) -> i32 {
 }
 
 fn safe_default_filename(server_name: &str) -> Result<&str, String> {
-    let decrypted = if server_name.to_ascii_lowercase().ends_with(".enc4") {
-        &server_name[..server_name.len() - ".enc4".len()]
-    } else {
-        server_name
-    };
+    let decrypted = samloader_fus::decrypted_firmware_name(server_name);
     if decrypted.is_empty()
         || decrypted == "."
         || decrypted == ".."
@@ -291,7 +284,12 @@ mod tests {
             safe_default_filename("firmware.zip.ENC4").unwrap(),
             "firmware.zip"
         );
+        assert_eq!(
+            safe_default_filename("legacy.zip.ENC2").unwrap(),
+            "legacy.zip"
+        );
         for name in [
+            ".enc2",
             "../firmware.zip.enc4",
             "folder/file.enc4",
             "folder\\file.enc4",

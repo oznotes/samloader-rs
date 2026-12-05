@@ -28,7 +28,7 @@ mod xml;
 pub use archive::{FirmwareZipEntry, extract_firmware_zip_entries, list_firmware_zip_entries};
 pub use download::{DownloadProgress, MAX_DOWNLOAD_THREADS};
 pub use error::{Error, Result};
-pub use fusclient::{Aes128EcbDec, FusClient};
+pub use fusclient::{Aes128EcbDec, FusClient, fetch_history};
 pub use xml::{BinaryInform, VersionInfo};
 
 // Re-export public dependencies to avoid type mismatch and SemVer issues in public APIs.
@@ -38,17 +38,55 @@ pub use reqwest;
 
 const VERSION_XML_BASE_URL: &str = "https://fota-cloud-dn.ospserver.net:443/firmware/";
 
+/// Returns the firmware filename with its FUS encryption suffix removed.
+pub fn decrypted_firmware_name(filename: &str) -> &str {
+    match filename.rsplit_once('.') {
+        Some((name, ext))
+            if ext.eq_ignore_ascii_case("enc2") || ext.eq_ignore_ascii_case("enc4") =>
+        {
+            name
+        }
+        _ => filename,
+    }
+}
+
 /// Queries and fetches the standard firmware `version.xml` document for the specified device model and region.
 pub fn fetch_version_xml(model: &str, region: &str) -> reqwest::Result<VersionInfo> {
-    let version_xml = fetch_version_xml_text(model, region)?;
+    let client = http::client_builder().build()?;
+    let version_xml = fetch_version_xml_response(&client, version_xml_url(model, region))?
+        .error_for_status()?
+        .text()?;
     Ok(xml::parse_version_xml(&version_xml).expect("Failed to parse version.xml"))
 }
 
 /// Queries the standard firmware `version.xml` document without panicking when
 /// the server returns malformed XML or no matching firmware version.
 pub fn try_fetch_version_xml(model: &str, region: &str) -> Result<VersionInfo> {
-    let version_xml = fetch_version_xml_text(model, region)?;
-    parse_version_xml_response(&version_xml, model, region)
+    let client = http::client_builder().build()?;
+    let response = fetch_version_xml_response(&client, version_xml_url(model, region))?;
+    read_version_response(response, model, region)
+}
+
+fn read_version_response(
+    response: reqwest::blocking::Response,
+    model: &str,
+    region: &str,
+) -> Result<VersionInfo> {
+    if let Err(error) = response.error_for_status_ref() {
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            || (response.status() == reqwest::StatusCode::FORBIDDEN
+                && response
+                    .text()
+                    .is_ok_and(|text| xml::is_s3_not_found_xml(&text)))
+        {
+            return Err(Error::FirmwareNotFound {
+                model: model.to_owned(),
+                region: region.to_owned(),
+            });
+        }
+        return Err(error.into());
+    }
+    parse_version_xml_response(&response.text()?, model, region)
 }
 
 fn parse_version_xml_response(xml: &str, model: &str, region: &str) -> Result<VersionInfo> {
@@ -59,16 +97,14 @@ fn parse_version_xml_response(xml: &str, model: &str, region: &str) -> Result<Ve
     })
 }
 
-fn fetch_version_xml_text(model: &str, region: &str) -> reqwest::Result<String> {
-    let version_url = version_xml_url(model, region);
-    let client = http::client_builder().build()?;
-    let version_xml = client
+fn fetch_version_xml_response(
+    client: &reqwest::blocking::Client,
+    version_url: reqwest::Url,
+) -> reqwest::Result<reqwest::blocking::Response> {
+    client
         .get(version_url)
         .header(reqwest::header::USER_AGENT, "Kies2.0_FUS")
-        .send()?
-        .text()?;
-
-    Ok(version_xml)
+        .send()
 }
 
 fn version_xml_url(model: &str, region: &str) -> reqwest::Url {

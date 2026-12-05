@@ -28,6 +28,63 @@ const FUS_DOWNLOAD_ENDPOINT: &str =
 /// Block decryption cipher alias using AES-128 in ECB mode for FUS stream processing.
 pub type Aes128EcbDec = ecb::Decryptor<aes::Aes128>;
 
+/// Queries firmware history without opening a download session, falling back
+/// to the model's version catalogue when SmartHistory is unavailable.
+pub fn fetch_history(model: &str, region: &str) -> Result<VersionInfo> {
+    let client = http::client_builder().build()?;
+    fetch_catalogue(
+        &client,
+        FUS_API_BASE,
+        crate::version_xml_url(model, region),
+        model,
+        region,
+    )
+}
+
+fn fetch_catalogue(
+    client: &Client,
+    api_base: &str,
+    version_url: reqwest::Url,
+    model: &str,
+    region: &str,
+) -> Result<VersionInfo> {
+    let history = fetch_history_xml(client, api_base, model, region)
+        .map_err(Error::from)
+        .and_then(|xml| parse_history_response(&xml, model, region));
+    history.or_else(|history_error| {
+        let version = crate::fetch_version_xml_response(client, version_url)
+            .map_err(Error::from)
+            .and_then(|response| crate::read_version_response(response, model, region));
+        version.map_err(|version_error| match history_error {
+            Error::InvalidResponse { .. } => version_error,
+            _ => Error::HistoryUnavailable {
+                history: Box::new(history_error),
+                version: Box::new(version_error),
+            },
+        })
+    })
+}
+
+fn fetch_history_xml(
+    client: &Client,
+    api_base: &str,
+    model: &str,
+    region: &str,
+) -> reqwest::Result<String> {
+    let (nonce, signature) = auth::compute_history_headers(model);
+    let authorization = format!(
+        "FUS nonce=\"{nonce}\", signature=\"{signature}\", nc=\"00000001\", type=\"auth\", realm=\"interface\""
+    );
+    client
+        .post(format!("{api_base}/SmartHistory.do"))
+        .header(AUTHORIZATION, authorization)
+        .header(USER_AGENT, "SMART 2.0")
+        .body(xml::history_req_xml(model, region))
+        .send()?
+        .error_for_status()?
+        .text()
+}
+
 /// Authentication token state. The download GET signs every request with
 /// `encnonce`/`auth`; these expire, so they live behind a lock and are shared
 /// by reference across all download threads (which only read them) and the
@@ -149,14 +206,6 @@ impl FusClient {
         )
     }
 
-    fn make_history_authorization_value(&self, model: &str) -> String {
-        let (client_nonce, signature) = auth::compute_history_headers(model);
-        format!(
-            "FUS nonce=\"{}\", signature=\"{}\", nc=\"00000001\", type=\"auth\", realm=\"interface\"",
-            client_nonce, signature
-        )
-    }
-
     fn make_req(&self, path: &str, authorization: String, data: &str) -> reqwest::Result<Response> {
         let url = format!("{}/{}", self.api_base.trim_end_matches('/'), path);
         let resp = self
@@ -193,25 +242,15 @@ impl FusClient {
 
     /// Fetches the historical list of released firmware versions for the target model and region.
     pub fn fetch_history(&self, model: &str, region: &str) -> reqwest::Result<VersionInfo> {
-        let xml = self.fetch_history_xml(model, region)?;
+        let xml = fetch_history_xml(&self.client, &self.api_base, model, region)?;
         Ok(xml::parse_history_xml(&xml).expect("Failed to parse history.xml"))
     }
 
     /// Fetches firmware release history without panicking when the server
     /// returns malformed XML or no matching firmware entries.
     pub fn try_fetch_history(&self, model: &str, region: &str) -> Result<VersionInfo> {
-        let xml = self.fetch_history_xml(model, region)?;
+        let xml = fetch_history_xml(&self.client, &self.api_base, model, region)?;
         parse_history_response(&xml, model, region)
-    }
-
-    fn fetch_history_xml(&self, model: &str, region: &str) -> reqwest::Result<String> {
-        let req_xml = xml::history_req_xml(model, region);
-        let resp = self.make_req(
-            "SmartHistory.do",
-            self.make_history_authorization_value(model),
-            &req_xml,
-        )?;
-        resp.text()
     }
 
     /// Requests a download authorization ticket from FUS for the currently selected firmware file.
@@ -516,6 +555,78 @@ fn invalid_download_response(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalogue_fixture(
+        history_status: u16,
+        fallback_status: u16,
+        fallback_body: &str,
+    ) -> Result<VersionInfo> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for (request_line, status, body) in [
+                    ("POST /SmartHistory.do ", history_status, "<FUSMsg/>"),
+                    ("GET /version.xml ", fallback_status, fallback_body),
+                ] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut buf = [0_u8; 4096];
+                    let count = socket.read(&mut buf).unwrap();
+                    assert!(buf[..count].starts_with(request_line.as_bytes()));
+                    write!(socket, "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let client = http::client_builder().no_proxy().build().unwrap();
+            fetch_catalogue(
+                &client,
+                &url,
+                format!("{url}/version.xml").parse().unwrap(),
+                "GT-I9305",
+                "XSP",
+            )
+        })
+    }
+
+    #[test]
+    fn history_fallback_reports_catalogue_status() {
+        for (status, body, missing) in [
+            (404, "", true),
+            (403, "<Error><Code>AccessDenied</Code></Error>", true),
+            (403, "<Error><Code>NoSuchKey</Code></Error>", true),
+            (403, "<html>Access Denied</html>", false),
+            (503, "", false),
+        ] {
+            let error = catalogue_fixture(200, status, body).err().unwrap();
+            if missing {
+                assert!(
+                    matches!(error, Error::FirmwareNotFound { model, region } if model == "GT-I9305" && region == "XSP")
+                );
+            } else {
+                assert!(
+                    matches!(error, Error::Network(err) if err.status().map(|s| s.as_u16()) == Some(status))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn history_outage_uses_catalogue_and_retains_both_errors_on_failure() {
+        let info =
+            catalogue_fixture(503, 200, "<version><latest>A/B/C</latest></version>").unwrap();
+        assert_eq!(info.latest, "A/B/C/A");
+        let error = catalogue_fixture(503, 403, "<html>Forbidden</html>")
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, Error::HistoryUnavailable { history, version }
+            if matches!(*history, Error::Network(ref err) if err.status() == Some(StatusCode::SERVICE_UNAVAILABLE))
+            && matches!(*version, Error::Network(ref err) if err.status() == Some(StatusCode::FORBIDDEN)))
+        );
+    }
 
     #[test]
     fn production_binary_endpoint_uses_legacy_plain_http() {

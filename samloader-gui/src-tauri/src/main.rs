@@ -2,9 +2,7 @@
 
 use fs2::available_space;
 use memmap2::{Mmap, MmapOptions};
-use samloader_fus::{
-    DownloadProgress, FusClient, extract_firmware_zip_entries, try_fetch_version_xml,
-};
+use samloader_fus::{DownloadProgress, FusClient, extract_firmware_zip_entries, fetch_history};
 use samloader_odin::{
     FirmwareFile, FirmwareInfo, FirmwareLz4File, Lz4FrameHeader, OdinManager, UsbBackendOption,
     create_backend, detect_device_present_checked, reboot_download, validate_firmware_plan,
@@ -13,7 +11,7 @@ use samloader_odin::{
 use samloader_pit::{DeviceType, PitData, PitEntry};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
@@ -297,11 +295,40 @@ struct DownloadIdentity {
     output_path: Option<String>,
 }
 
+// Sample transfer progress over the last three seconds, as in the
+// upstream downloader. A resume starts a new window at the current offset.
+struct DownloadRate(VecDeque<(Instant, u64)>);
+
+impl DownloadRate {
+    fn new(now: Instant, position: u64) -> Self {
+        Self(VecDeque::from([(now, position)]))
+    }
+
+    fn sample(&mut self, now: Instant, position: u64, finished: bool) -> Option<f64> {
+        let &(last, _) = self.0.back()?;
+        if !finished && now.duration_since(last) < Duration::from_millis(150) {
+            return None;
+        }
+        while self.0.len() > 1 && now.duration_since(self.0[1].0) >= Duration::from_secs(3) {
+            self.0.pop_front();
+        }
+        let &(start, offset) = self.0.front()?;
+        self.0.push_back((now, position));
+        let seconds = now.duration_since(start).as_secs_f64();
+        Some(if seconds > 0.0 {
+            position.saturating_sub(offset) as f64 / seconds
+        } else {
+            0.0
+        })
+    }
+}
+
 struct DownloadControl {
     cancelled: AtomicBool,
     paused: Mutex<bool>,
     pause_changed: Condvar,
     position: AtomicU64,
+    rate: Mutex<DownloadRate>,
     total: AtomicU64,
     identity: Mutex<DownloadIdentity>,
 }
@@ -313,6 +340,7 @@ impl DownloadControl {
             paused: Mutex::new(false),
             pause_changed: Condvar::new(),
             position: AtomicU64::new(0),
+            rate: Mutex::new(DownloadRate::new(Instant::now(), 0)),
             total: AtomicU64::new(0),
             identity: Mutex::new(DownloadIdentity::default()),
         }
@@ -365,10 +393,16 @@ impl DownloadControl {
         if !*paused {
             false
         } else {
+            self.reset_rate();
             *paused = false;
             self.pause_changed.notify_all();
             true
         }
+    }
+
+    fn reset_rate(&self) {
+        *self.rate.lock().unwrap_or_else(|e| e.into_inner()) =
+            DownloadRate::new(Instant::now(), self.position.load(Ordering::Acquire));
     }
 
     fn cancel(&self) -> bool {
@@ -461,27 +495,12 @@ struct TauriDownloadProgress {
     total: u64,
     filename: String,
     output_path: String,
-    started: Instant,
-    last_emit_ms: AtomicU64,
     verbose: bool,
 }
 
 impl DownloadProgress for TauriDownloadProgress {
     fn inc(&self, bytes: u64) {
-        let position = self.control.position.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
-        let elapsed_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let last_emit = self.last_emit_ms.load(Ordering::Acquire);
-        if position < self.total && elapsed_ms.saturating_sub(last_emit) < 150 {
-            return;
-        }
-        if self
-            .last_emit_ms
-            .compare_exchange(last_emit, elapsed_ms, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
+        self.control.position.fetch_add(bytes, Ordering::AcqRel);
         let paused = self
             .control
             .paused
@@ -490,6 +509,16 @@ impl DownloadProgress for TauriDownloadProgress {
         if *paused || self.control.cancelled.load(Ordering::Acquire) {
             return;
         }
+        let position = self.position();
+        let Some(speed_bps) = self
+            .control
+            .rate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample(Instant::now(), position, position >= self.total)
+        else {
+            return;
+        };
         let _ = self.app.emit(
             "download-progress",
             DownloadEvent {
@@ -498,7 +527,7 @@ impl DownloadProgress for TauriDownloadProgress {
                 path: Some(self.output_path.clone()),
                 bytes: position,
                 total: self.total,
-                speed_bps: position as f64 / elapsed,
+                speed_bps,
                 message: None,
             },
         );
@@ -618,12 +647,9 @@ fn decrypted_filename(server_filename: &str) -> Result<String, String> {
         .next()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "Samsung returned an invalid firmware filename.".to_string())?;
-    let mut filename = basename.to_string();
-    if filename.to_ascii_lowercase().ends_with(".enc4") {
-        filename.truncate(filename.len() - ".enc4".len());
-    }
-    validate_output_filename(&filename)?;
-    Ok(filename)
+    let filename = samloader_fus::decrypted_firmware_name(basename);
+    validate_output_filename(filename)?;
+    Ok(filename.to_owned())
 }
 
 fn validate_output_filename(filename: &str) -> Result<(), String> {
@@ -798,9 +824,6 @@ fn resolve_download(req: &DownloadRequest) -> Result<ResolvedDownload, String> {
         return Err("Parallel connections must be between 1 and 32.".to_string());
     }
 
-    let mut client = FusClient::new().map_err(|e| {
-        format!("Could not connect to Samsung's firmware service. Check your connection and try again: {e}")
-    })?;
     let version = match req
         .version
         .as_deref()
@@ -809,14 +832,7 @@ fn resolve_download(req: &DownloadRequest) -> Result<ResolvedDownload, String> {
     {
         Some(version) => normalize_version(version)?,
         None => {
-            let history = client
-                .try_fetch_history(&model, &region)
-                .or_else(|_| try_fetch_version_xml(&model, &region))
-                .map_err(|e| {
-                    format!(
-                        "No firmware history could be found for {model} / {region}. Verify the model and sales CSC, then try again: {e}"
-                    )
-                })?;
+            let history = fetch_history(&model, &region).map_err(|e| e.to_string())?;
             if history.latest.trim().is_empty() {
                 return Err(format!(
                     "Samsung did not return a latest firmware for {model} / {region}. Verify the model and sales CSC."
@@ -826,6 +842,9 @@ fn resolve_download(req: &DownloadRequest) -> Result<ResolvedDownload, String> {
         }
     };
 
+    let mut client = FusClient::new().map_err(|e| {
+        format!("Could not connect to Samsung's firmware service. Check your connection and try again: {e}")
+    })?;
     client
         .try_fetch_binary_info(&model, &region, &version)
         .map_err(|e| {
@@ -3111,14 +3130,13 @@ fn run_download(
         )),
     );
 
+    control.reset_rate();
     let progress = TauriDownloadProgress {
         app: app.clone(),
         control: Arc::clone(&control),
         total: preflight.size,
         filename: preflight.filename.clone(),
         output_path: preflight.path.clone(),
-        started: Instant::now(),
-        last_emit_ms: AtomicU64::new(0),
         verbose: req.verbose,
     };
 
@@ -3256,20 +3274,7 @@ async fn check_updates(model: String, region: String) -> Result<UpdateInfo, Stri
     run_blocking(move || {
         let model = normalize_model(&model)?;
         let region = normalize_region(&region)?;
-        let history = match FusClient::new() {
-            Ok(client) => client
-                .try_fetch_history(&model, &region)
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        };
-        let info = match history {
-            Ok(info) => info,
-            Err(history_error) => try_fetch_version_xml(&model, &region).map_err(|version_error| {
-                format!(
-                    "No firmware history could be found for {model} / {region}. Verify the model and sales CSC. History request: {history_error}. Version request: {version_error}"
-                )
-            })?,
-        };
+        let info = fetch_history(&model, &region).map_err(|error| error.to_string())?;
         Ok(UpdateInfo {
             latest: info.latest,
             previous: info.previous,
@@ -3719,6 +3724,27 @@ fn main() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn download_rate_tracks_recent_bytes_and_resets_on_resume() {
+        let start = Instant::now();
+        let mut rate = DownloadRate::new(start, 0);
+        assert!(rate.sample(start, 10, false).is_none());
+        for second in 1..=5 {
+            rate.sample(start + Duration::from_secs(second), 100 * second, false);
+        }
+        assert_eq!(
+            rate.sample(start + Duration::from_secs(8), 1100, false),
+            Some(200.0)
+        );
+
+        let resumed = start + Duration::from_secs(60);
+        let mut rate = DownloadRate::new(resumed, 1100);
+        assert_eq!(
+            rate.sample(resumed + Duration::from_secs(1), 1140, true),
+            Some(40.0)
+        );
+    }
+
     fn adb_row(serial: &str, state: &str) -> AdbDeviceRow {
         AdbDeviceRow {
             serial: serial.to_string(),
@@ -3814,6 +3840,11 @@ mod tests {
             "G998BXX.zip"
         );
         assert_eq!(decrypted_filename("firmware.ENC4").unwrap(), "firmware");
+        assert_eq!(
+            decrypted_filename("folder/legacy.zip.ENC2").unwrap(),
+            "legacy.zip"
+        );
+        assert!(decrypted_filename(".enc2").is_err());
         assert_eq!(decrypted_filename("firmware.zip").unwrap(), "firmware.zip");
     }
 

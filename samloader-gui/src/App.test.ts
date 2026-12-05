@@ -15,12 +15,14 @@ import {
   packagesForFlashRequest,
   powerShellQuote,
   readPreferences,
+  singleFirmwareZip,
   validatePreferences,
   zipReviewValid,
 } from "./App";
 
 describe("download destination safety", () => {
   it("never auto-replaces a partial file that another process may own", () => {
+    expect(canStartDownloadPlan(true, false, false, false)).toBe(true);
     expect(canStartDownloadPlan(true, false, true, true)).toBe(false);
     expect(canStartDownloadPlan(true, true, false, false)).toBe(false);
     expect(canStartDownloadPlan(true, true, false, true)).toBe(true);
@@ -144,18 +146,25 @@ describe("flash safety classification", () => {
   });
 
   it("explains why a flash is blocked", () => {
-    expect(flashReadinessMessage(0, false, true, false, false, []))
+    expect(flashReadinessMessage(0, false, false, []))
       .toBe("Select at least one firmware package.");
-    expect(flashReadinessMessage(4, false, true, false, true, ["cp"]))
+    expect(flashReadinessMessage(4, false, true, ["cp"]))
       .toBe("Repartition requires CP.");
-    expect(flashReadinessMessage(4, false, true, false, true, [], false))
+    expect(flashReadinessMessage(4, false, true, [], false))
       .toBe("Repartition requires regular CSC (factory reset); HOME_CSC cannot be used.");
-    expect(flashReadinessMessage(4, false, false, false, false, []))
-      .toBe("Connect a Download Mode device or enable Wait for device.");
+    expect(flashReadinessMessage(4, false, false, []))
+      .toBe("Ready to review flash.");
   });
 });
 
 describe("zip flash readiness", () => {
+  it("accepts exactly one ZIP from the firmware shortcut", () => {
+    expect(singleFirmwareZip(["D:\\Firmware files\\Build.ZIP"])).toBe("D:\\Firmware files\\Build.ZIP");
+    expect(singleFirmwareZip(["one.zip", "two.zip"])).toBeNull();
+    expect(singleFirmwareZip(["update.zip.exe"])).toBeNull();
+    expect(singleFirmwareZip([])).toBeNull();
+  });
+
   const scan = {
     packages: { ap: "AP_x.tar.md5", csc: "HOME_CSC_x.tar.md5" },
     identity: { path: "C:\\fw.zip", canonicalPath: "C:\\fw.zip", size: 10, modifiedUnixNanos: "1" },
@@ -164,6 +173,8 @@ describe("zip flash readiness", () => {
   };
 
   it("accepts scanned ZIPs with stored or compressed members", () => {
+    expect(flashReadinessMessage(0, false, false, [], true, true, "zip", true, scan))
+      .toBe("Select at least one firmware package.");
     expect(zipReviewValid("zip", null)).toBe(false);
     expect(zipReviewValid("zip", scan)).toBe(true);
     expect(zipReviewValid("zip", { ...scan, nonStored: ["AP_x.tar.md5"] })).toBe(true);
@@ -172,17 +183,17 @@ describe("zip flash readiness", () => {
   });
 
   it("prompts for a ZIP, then a scan, before it is ready", () => {
-    expect(flashReadinessMessage(0, false, true, false, false, [], true, true, "zip", false, null))
+    expect(flashReadinessMessage(0, false, false, [], true, true, "zip", false, null))
       .toBe("Choose a firmware ZIP.");
-    expect(flashReadinessMessage(0, false, true, false, false, [], true, true, "zip", true, null))
+    expect(flashReadinessMessage(0, false, false, [], true, true, "zip", true, null))
       .toBe("Scan the ZIP to review its packages.");
-    expect(flashReadinessMessage(2, false, true, false, false, [], true, true, "zip", true, scan))
+    expect(flashReadinessMessage(2, false, false, [], true, true, "zip", true, scan))
       .toBe("Ready to review flash.");
   });
 
   it("allows compressed members after a successful scan", () => {
     const message = flashReadinessMessage(
-      2, false, true, false, false, [], true, true,
+      2, false, false, [], true, true,
       "zip", true, { ...scan, nonStored: ["AP_x.tar.md5"] },
     );
     expect(message).toBe("Ready to review flash.");
