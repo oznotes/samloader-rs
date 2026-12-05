@@ -16,12 +16,14 @@
 
 #![deny(missing_docs)]
 
+mod device_info;
 mod error;
 mod firmware;
 mod odin;
 mod packets;
 mod usb;
 
+pub use device_info::{DownloadIdentity, query_download_identity};
 pub use error::{LokeError, OdinError};
 pub use firmware::{
     FirmwareFile, FirmwareInfo, FirmwareLz4File, Lz4FrameHeader, validate_firmware_plan,

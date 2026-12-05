@@ -31,6 +31,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { version as desktopVersion } from "../package.json";
 
 type View = "firmware" | "flash" | "device" | "verify" | "settings";
 type Theme = "dark" | "light";
@@ -99,13 +100,10 @@ type DownloadPlan = {
   partConflict: boolean;
 };
 
-type AndroidDevice = {
-  status: string;
-  connected: boolean;
-  model?: string | null;
-  region?: string | null;
-  serial?: string | null;
-  message: string;
+type DownloadModeIdentity = {
+  model: string | null;
+  region: string | null;
+  bootloaderVersion: string | null;
 };
 
 export type Preferences = {
@@ -366,15 +364,22 @@ export const firmwareIdentityMatches = (
 ) => expectedModel.trim().toUpperCase() === model.trim().toUpperCase()
   && expectedRegion.trim().toUpperCase() === region.trim().toUpperCase();
 
-export const detectedFirmwareIdentity = (device: Pick<AndroidDevice, "model" | "region">) => ({
-  model: device.model?.trim().toUpperCase() ?? "",
-  region: device.region?.trim().toUpperCase() ?? "",
-});
+const MODEL_PATTERN = /^[A-Z0-9_.-]{2,48}$/;
+const CSC_PATTERN = /^[A-Z0-9]{3}$/;
+
+export function detectedFirmwareIdentity(device: Pick<DownloadModeIdentity, "model" | "region">) {
+  const model = device.model?.trim().toUpperCase() ?? "";
+  const region = device.region?.trim().toUpperCase() ?? "";
+  return {
+    model: MODEL_PATTERN.test(model) ? model : "",
+    region: CSC_PATTERN.test(region) ? region : "",
+  };
+}
 
 export function App() {
   const saved = useRef(readPreferences()).current;
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: "2.0.4",
+    version: desktopVersion,
     defaultBackend: "vcom",
     backends: ["vcom", "nusb"],
   });
@@ -382,6 +387,8 @@ export function App() {
   const [view, setView] = useState<View>("firmware");
   const viewRef = useRef<View>("firmware");
   const [backend, setBackend] = useState(saved.backend ?? "vcom");
+  const backendRef = useRef(backend);
+  backendRef.current = backend;
   const [verbose, setVerbose] = useState(saved.verbose ?? false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -395,7 +402,8 @@ export function App() {
   const [pitSnapshotId, setPitSnapshotId] = useState<string | null>(null);
   const [deviceMessage, setDeviceMessage] = useState("Odin / download mode");
   const [deviceError, setDeviceError] = useState("");
-  const deviceStatusInFlight = useRef(false);
+  const deviceStatusInFlight = useRef<Promise<DeviceStatus> | null>(null);
+  const identityReadInFlight = useRef(false);
 
   const [dModel, setDModel] = useState(saved.model ?? "");
   const [dRegion, setDRegion] = useState(saved.region ?? "");
@@ -417,8 +425,8 @@ export function App() {
   const [firmwareResults, setFirmwareResults] = useState<FirmwareResults | null>(null);
   const [firmwareFilter, setFirmwareFilter] = useState<FirmwareFilter>("all");
   const [firmwareQuery, setFirmwareQuery] = useState("");
-  const [androidDevice, setAndroidDevice] = useState<AndroidDevice | null>(null);
-  const [androidDetecting, setAndroidDetecting] = useState(false);
+  const [bootloaderVersion, setBootloaderVersion] = useState<string | null>(null);
+  const [readingIdentity, setReadingIdentity] = useState(false);
   const firmwareSearchGeneration = useRef(0);
 
   const [flashMode, setFlashMode] = useState<FlashMode>("folder");
@@ -454,12 +462,14 @@ export function App() {
   const activeOperationRef = useRef<ActiveOperation | null>(null);
 
   const refreshDeviceStatus = useCallback(async (wait = false, showBusy = false): Promise<DeviceStatus | null> => {
-    if (deviceStatusInFlight.current) return null;
-    deviceStatusInFlight.current = true;
+    if (deviceStatusInFlight.current || identityReadInFlight.current) return null;
     if (showBusy) setDeviceBusy(true);
 
     try {
-      const result = await invoke<DeviceStatus>("detect_download_device", { backend, wait });
+      const pending = invoke<DeviceStatus>("detect_download_device", { backend, wait });
+      deviceStatusInFlight.current = pending;
+      const result = await pending;
+      if (backend !== backendRef.current || identityReadInFlight.current) return null;
       setDeviceConnected(result.connected);
       setDeviceMessage(result.label);
       if (!result.connected) {
@@ -468,6 +478,7 @@ export function App() {
       }
       return result;
     } catch (error) {
+      if (backend !== backendRef.current || identityReadInFlight.current) return null;
       const message = errorMessage(error);
       setDeviceConnected(false);
       setPitRows([]);
@@ -477,7 +488,7 @@ export function App() {
       return null;
     } finally {
       if (showBusy) setDeviceBusy(false);
-      deviceStatusInFlight.current = false;
+      deviceStatusInFlight.current = null;
     }
   }, [backend]);
 
@@ -489,14 +500,14 @@ export function App() {
       ? "flash-wait"
       : downloadInFlight
         ? "download"
-        : deviceBusy || androidDetecting
+        : deviceBusy || readingIdentity
           ? "device"
           : null;
   const operationLocked = activeOperation !== null;
   const operationView: View | null = activeOperation === "download"
     ? "firmware"
     : activeOperation === "device"
-      ? (androidDetecting ? "firmware" : "device")
+      ? (readingIdentity ? "firmware" : "device")
       : activeOperation
         ? "flash"
         : null;
@@ -605,11 +616,16 @@ export function App() {
 
   useEffect(() => {
     setDeviceConnected(false);
+    setBootloaderVersion(null);
     setPitRows([]);
     setPitSnapshotId(null);
     setDeviceError("");
     setDeviceMessage("Odin / download mode");
   }, [backend]);
+
+  useEffect(() => {
+    if (!deviceConnected) setBootloaderVersion(null);
+  }, [deviceConnected]);
 
   useEffect(() => {
     if (view === "firmware") return;
@@ -912,7 +928,7 @@ export function App() {
     setFirmwareError("");
     setFirmwareFilter("all");
     setFirmwareQuery("");
-    setAndroidDevice(null);
+    setBootloaderVersion(null);
     setLastFirmware(null);
     setDownloadState("idle");
     setDownloadEvent(null);
@@ -922,8 +938,8 @@ export function App() {
   function validateFirmwareIdentity(model = dModel, region = dRegion) {
     const cleanModel = model.trim().toUpperCase();
     const cleanRegion = region.trim().toUpperCase();
-    if (!/^[A-Z0-9_.-]{2,48}$/.test(cleanModel)) return "Enter a valid 2–48 character device model, for example SM-S931U1.";
-    if (!/^[A-Z0-9]{3}$/.test(cleanRegion)) return "Enter a three-character sales code (CSC), for example XAA.";
+    if (!MODEL_PATTERN.test(cleanModel)) return "Enter a valid 2–48 character device model, for example SM-S931U1.";
+    if (!CSC_PATTERN.test(cleanRegion)) return "Enter a three-character sales code (CSC), for example XAA.";
     return "";
   }
 
@@ -960,11 +976,18 @@ export function App() {
     }
   }
 
-  async function useConnectedDevice() {
-    if (androidDetecting) return;
+  async function readDownloadIdentity() {
+    if (identityReadInFlight.current || operationLocked || downloadLocked) return;
+    identityReadInFlight.current = true;
+    setReadingIdentity(true);
     setFirmwareState("idle");
     const generation = ++firmwareSearchGeneration.current;
-    setAndroidDetecting(true);
+    setBootloaderVersion(null);
+    setDeviceConnected(false);
+    setPitRows([]);
+    setPitSnapshotId(null);
+    setDModel("");
+    setDRegion("");
     setFirmwareError("");
     setFirmwareResults(null);
     setDVersion("");
@@ -973,28 +996,31 @@ export function App() {
     setDownloadEvent(null);
     setDownloadError("");
     try {
-      const result = await invoke<AndroidDevice>("detect_android_device");
+      // An automatic presence check may already own the USB backend.
+      const pendingStatus = deviceStatusInFlight.current;
+      if (pendingStatus) await pendingStatus.catch(() => undefined);
+      if (backend !== backendRef.current || generation !== firmwareSearchGeneration.current) return;
+      const result = await invoke<DownloadModeIdentity>("read_download_identity", { backend });
+      if (backend !== backendRef.current) return;
+      setDeviceConnected(true);
+      setDeviceMessage("Download Mode device");
       if (generation !== firmwareSearchGeneration.current) return;
-      setAndroidDevice(result);
-      if (!result.connected) {
-        setFirmwareError(result.message || "No authorized Android device was found. Connect it with USB debugging enabled.");
-        return;
-      }
       const { model, region } = detectedFirmwareIdentity(result);
-      // Assign both values so an incomplete second device cannot inherit the
-      // previous device's model or sales CSC.
       setDModel(model);
       setDRegion(region);
+      setBootloaderVersion(result.bootloaderVersion);
       if (!model || !region) {
-        setFirmwareError(`${result.message || "Device detected."} ${!model && !region ? "Model and CSC could not be read." : !model ? "Model could not be read." : "CSC could not be read."} Enter the missing value to search.`);
+        const missing = !model && !region ? "model and sales CSC" : !model ? "model" : "sales CSC";
+        setFirmwareError(`The device did not report a usable ${missing}. Enter it above to search.`);
         return;
       }
-      await searchFirmwares(model, region);
+      void searchFirmwares(model, region);
     } catch (error) {
-      if (generation !== firmwareSearchGeneration.current) return;
+      if (backend !== backendRef.current || generation !== firmwareSearchGeneration.current) return;
       setFirmwareError(errorMessage(error));
     } finally {
-      setAndroidDetecting(false);
+      identityReadInFlight.current = false;
+      setReadingIdentity(false);
     }
   }
 
@@ -1275,17 +1301,8 @@ export function App() {
   const downloadEta = downloadSpeed > 0 && downloadTotal > downloadedBytes
     ? fmtDuration((downloadTotal - downloadedBytes) / downloadSpeed)
     : "--";
-  const anyDeviceConnected = deviceConnected || Boolean(androidDevice?.connected);
-  const deviceStatusTitle = deviceConnected
-    ? "Download mode device"
-    : androidDevice?.connected
-      ? "Android device"
-    : deviceBusy
-      ? "Detecting..."
-      : "No download-mode device";
-  const sidebarDeviceMessage = deviceConnected ? backend.toUpperCase() : androidDevice?.connected
-    ? `${androidDevice.model ?? "Samsung device"}${androidDevice.serial ? ` · ${androidDevice.serial}` : ""}`
-    : "USB · " + backend.toUpperCase();
+  const deviceStatusTitle = readingIdentity ? "Reading device…" : deviceBusy ? "Checking device…"
+    : deviceConnected ? "Download Mode device" : "No Download Mode device";
   const operationMessage = activeOperation === "download"
     ? downloadState === "paused" ? "Firmware download paused · keep samloader open" : downloadState === "canceling" ? "Stopping download safely · keep samloader open" : "Firmware download in progress · keep samloader open"
     : activeOperation === "flash-wait"
@@ -1328,10 +1345,10 @@ export function App() {
           </NavGroup>
           <div className="sidebar-spacer" />
           <div className="device-card">
-            <StatusDot connected={anyDeviceConnected} busy={deviceBusy || androidDetecting} />
+            <StatusDot connected={deviceConnected} busy={deviceBusy || readingIdentity} />
             <div>
               <strong>{deviceStatusTitle}</strong>
-              <span>{sidebarDeviceMessage}</span>
+              <span>USB · {backend.toUpperCase()}</span>
             </div>
           </div>
           <div className="sidebar-actions">
@@ -1369,15 +1386,15 @@ export function App() {
             {view === "firmware" && (
               <div className="stack wide firmware-stack">
                 <Card className="firmware-search-card">
-                  <form className="firmware-search-grid" onSubmit={(event) => { event.preventDefault(); if (!downloadLocked && !androidDetecting && firmwareState !== "active") void searchFirmwares(); }}>
+                  <form className="firmware-search-grid" onSubmit={(event) => { event.preventDefault(); if (!downloadLocked && firmwareState !== "active") void searchFirmwares(); }}>
                     <Field label="Device model">
-                      <input disabled={downloadLocked || androidDetecting} value={dModel} onChange={(e) => editFirmwareIdentity("model", e.target.value)} placeholder="SM-S931U1" autoComplete="off" aria-describedby="model-help" />
+                      <input disabled={downloadLocked} value={dModel} onChange={(e) => editFirmwareIdentity("model", e.target.value)} placeholder="SM-S931U1" autoComplete="off" aria-describedby="model-help" />
                     </Field>
                     <Field label="Sales code (CSC)">
-                      <input disabled={downloadLocked || androidDetecting} value={dRegion} onChange={(e) => editFirmwareIdentity("region", e.target.value)} placeholder="XAA" list="known-csc-codes" autoComplete="off" aria-describedby="csc-help" />
+                      <input disabled={downloadLocked} value={dRegion} onChange={(e) => editFirmwareIdentity("region", e.target.value)} placeholder="XAA" list="known-csc-codes" autoComplete="off" aria-describedby="csc-help" />
                       <datalist id="known-csc-codes">{KNOWN_CSC_CODES.map(([code, label]) => <option key={code} value={code}>{label}</option>)}</datalist>
                     </Field>
-                    <button type="submit" className="primary search-button" disabled={firmwareState === "active" || androidDetecting || downloadLocked}>
+                    <button type="submit" className="primary search-button" disabled={firmwareState === "active" || downloadLocked}>
                       <MagnifyingGlass /> {firmwareState === "active" ? "Searching…" : "Search firmware"}
                     </button>
                   </form>
@@ -1386,11 +1403,11 @@ export function App() {
                     <span id="csc-help">Select or enter a three-character region code.</span>
                   </div>
                   <div className="search-actions">
-                    <button className="ghost detect-android" disabled={operationLocked || downloadLocked} onClick={useConnectedDevice}>
-                      <DeviceMobile /> {androidDetecting ? "Reading device…" : "Use connected device"}
+                    <button className="ghost" disabled={operationLocked || downloadLocked} onClick={readDownloadIdentity}>
+                      <DeviceMobile /> {readingIdentity ? "Reading device…" : "Read from Download Mode"}
                     </button>
                   </div>
-                  {androidDevice?.connected && <div className="inline-info"><CheckCircle weight="fill" /> {androidDevice.message} {androidDevice.serial && <code>{androidDevice.serial}</code>}</div>}
+                  {bootloaderVersion && <div className="inline-info"><CheckCircle weight="fill" /><span>Bootloader at last read</span><code>{bootloaderVersion}</code></div>}
                   {firmwareError && <div className="inline-error" role="alert"><WarningOctagon /> <span>{firmwareError}</span></div>}
                   <details className="advanced-options download-settings">
                     <summary>Download settings</summary>

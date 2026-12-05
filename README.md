@@ -83,10 +83,15 @@ samloader flash --folder /path/to/firmware-folder --csc-mode wipe
 
 ### Windows desktop
 
-The desktop interface can list known stable, historical, and beta firmware;
-suggest or accept custom CSC regions; read the model and CSC from one authorized
-ADB device; download with pause/resume/cancel and disk-space preflight; inspect
-PIT data; verify `.tar.md5` packages; and flash from individual packages, an
+Connect one Samsung phone in Download Mode and choose **Read from Download Mode**
+in Firmware Explorer to fill in its model and sales code (CSC). Supported
+bootloaders return these fields through the read-only DVIF query. When both
+are available, the app searches for firmware automatically. If your bootloader
+omits a field, you can enter it yourself.
+
+The desktop interface lists stable, historical, and beta firmware. It supports
+download pause, resume, cancellation, and disk-space checks. It also reads PIT
+data, verifies `.tar.md5` packages, and flashes from individual packages, an
 official firmware ZIP, or an extracted firmware folder. The equivalent CLI
 command remains visible for review and copying. If you already have a firmware
 ZIP, drop it on Firmware Explorer or choose **Open firmware ZIP** to review
@@ -95,9 +100,9 @@ also supports legacy Samsung `.enc2` downloads.
 
 Use the signed installer for the normal consumer setup. The portable executable
 requires the Microsoft Edge WebView2 runtime, which is normally present on
-current Windows 10 and Windows 11 systems. Device identification requires
-Android Platform Tools (`adb`) in `PATH`; Download Mode operations require an
-appropriate Samsung USB/VCOM or WinUSB driver.
+current Windows 10 and Windows 11 systems. Device identification and flashing
+use the USB backend selected in Settings, with the matching Samsung VCOM or
+WinUSB driver.
 
 Every public Windows release includes:
 

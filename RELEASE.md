@@ -61,8 +61,10 @@ fails closed when either approval is absent or refers to another build.
 
 ## Required physical-device matrix
 
-- ADB: no device, unauthorized device, offline device, one device, and multiple
-  devices
+- Verify Firmware Explorer autofill over VCOM and NUSB with a DVIF-capable
+  phone, a partial reply, and a bootloader that does not support DVIF. Check
+  that a complete model and CSC start a search and that manual search works
+  when either value is unavailable.
 - Download Mode: no device, one device on VCOM, one device on NUSB, and multiple
   compatible devices
 - Firmware: latest stable, historical stable, unavailable beta, pause/resume,

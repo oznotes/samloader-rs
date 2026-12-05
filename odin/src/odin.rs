@@ -18,7 +18,7 @@ use crate::packets;
 use crate::packets::{InboundPacket, PitDataPacket, RequestPacket};
 use crate::usb::UsbTransfer;
 use samloader_pit::PitEntry;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Driver and session manager coordinating the Samsung Odin/Loke flashing protocol.
 pub struct OdinManager {
@@ -70,11 +70,33 @@ impl OdinManager {
         self.send_string("ODIN", 1000)
             .map_err(|_| OdinError::HandshakeSendFailed)?;
 
-        let response = self
+        let mut response = self
             .receive_string(1000)
             .map_err(|_| OdinError::HandshakeReceiveFailed)?;
 
-        if response == "LOKE" {
+        // Older devices can leave a DVIF "FAILunknown command" reply ahead
+        // of the ODIN acknowledgment. VCOM may split or combine these strings.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !response.ends_with("LOKE")
+            && response.len() < 1024
+            && ("LOKE".starts_with(&response)
+                || "FAIL".starts_with(&response)
+                || response.starts_with("FAIL"))
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let mut buffer = [0u8; 1024];
+            let count =
+                self.usb
+                    .receive_data(&mut buffer, (remaining.as_millis() as i32).max(1), false);
+            if count <= 0 {
+                break;
+            }
+            response.push_str(&String::from_utf8_lossy(&buffer[..count as usize]));
+        }
+        if response == "LOKE" || (response.starts_with("FAIL") && response.ends_with("LOKE")) {
             println!("Protocol initialization successful.\n");
             Ok(())
         } else {

@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -26,12 +25,6 @@ use tempfile::TempDir;
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 #[cfg(windows)]
 #[link(name = "Kernel32")]
 unsafe extern "system" {
@@ -154,13 +147,10 @@ struct DeviceStatus {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct AndroidDeviceInfo {
-    status: String,
-    connected: bool,
+struct FirmwareDeviceIdentity {
     model: Option<String>,
     region: Option<String>,
-    serial: Option<String>,
-    message: String,
+    bootloader_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -582,13 +572,6 @@ struct ResolvedDownload {
     part_path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AdbDeviceRow {
-    serial: String,
-    state: String,
-    model_hint: Option<String>,
-}
-
 fn normalize_model(value: &str) -> Result<String, String> {
     let value = value.trim().to_ascii_uppercase();
     if !(2..=48).contains(&value.len()) {
@@ -618,7 +601,19 @@ fn normalize_detected_region(value: &str) -> Option<String> {
     let region = normalize_region(value).ok()?;
     if matches!(
         region.as_str(),
-        "ODM" | "OJM" | "OLB" | "OXA" | "OXE" | "OXM" | "OXX" | "OYN" | "OWO"
+        "ODM"
+            | "OJM"
+            | "OLB"
+            | "OXA"
+            | "OXE"
+            | "OXM"
+            | "OXX"
+            | "OYM"
+            | "OYN"
+            | "OYV"
+            | "OWO"
+            | "000"
+            | "XXX"
     ) {
         None
     } else {
@@ -893,280 +888,6 @@ fn resolve_download(req: &DownloadRequest) -> Result<ResolvedDownload, String> {
         output_path,
         part_path,
     })
-}
-
-fn parse_adb_devices(output: &str) -> Vec<AdbDeviceRow> {
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty() && !line.starts_with("List of devices") && !line.starts_with('*')
-        })
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let serial = fields.next()?.to_string();
-            let state = fields.next()?.to_ascii_lowercase();
-            let model_hint = fields
-                .find_map(|field| field.strip_prefix("model:"))
-                .filter(|model| !model.is_empty())
-                .map(str::to_string);
-            Some(AdbDeviceRow {
-                serial,
-                state,
-                model_hint,
-            })
-        })
-        .collect()
-}
-
-fn device_status_from_rows(rows: &[AdbDeviceRow]) -> AndroidDeviceInfo {
-    if rows.is_empty() {
-        return AndroidDeviceInfo {
-            status: "not_found".to_string(),
-            connected: false,
-            model: None,
-            region: None,
-            serial: None,
-            message: "No Android device was found. Connect it by USB and enable USB debugging."
-                .to_string(),
-        };
-    }
-    if rows.len() > 1 {
-        return AndroidDeviceInfo {
-            status: "multiple".to_string(),
-            connected: false,
-            model: None,
-            region: None,
-            serial: None,
-            message: format!(
-                "{} Android devices are visible. Leave only the device you want to identify connected.",
-                rows.len()
-            ),
-        };
-    }
-
-    let row = &rows[0];
-    match row.state.as_str() {
-        "device" => AndroidDeviceInfo {
-            status: "connected".to_string(),
-            connected: true,
-            model: row.model_hint.clone(),
-            region: None,
-            serial: Some(row.serial.clone()),
-            message: "Android device connected.".to_string(),
-        },
-        "unauthorized" => AndroidDeviceInfo {
-            status: "unauthorized".to_string(),
-            connected: false,
-            model: row.model_hint.clone(),
-            region: None,
-            serial: Some(row.serial.clone()),
-            message: "Unlock the device and approve the USB debugging prompt, then try again."
-                .to_string(),
-        },
-        _ => AndroidDeviceInfo {
-            status: "offline".to_string(),
-            connected: false,
-            model: row.model_hint.clone(),
-            region: None,
-            serial: Some(row.serial.clone()),
-            message: format!(
-                "The Android device is not ready (ADB state: {}). Reconnect it and try again.",
-                row.state
-            ),
-        },
-    }
-}
-
-fn adb_command() -> Command {
-    let mut command = Command::new("adb");
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
-    command
-}
-
-fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::io::Result<Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("command stdout could not be captured"))?;
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("command stderr could not be captured"))?;
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).map(|_| bytes)
-    });
-    let started = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let stdout = stdout_reader
-                .join()
-                .map_err(|_| std::io::Error::other("stdout reader failed"))??;
-            let stderr = stderr_reader
-                .join()
-                .map_err(|_| std::io::Error::other("stderr reader failed"))??;
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "command timed out",
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn parse_android_properties(output: &str) -> HashMap<String, String> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (key, value) = line.trim().split_once("]: [")?;
-            let key = key.strip_prefix('[')?;
-            let value = value.strip_suffix(']')?.trim();
-            if value.is_empty() || value.eq_ignore_ascii_case("unknown") {
-                None
-            } else {
-                Some((key.to_string(), value.to_string()))
-            }
-        })
-        .collect()
-}
-
-fn adb_properties(serial: &str) -> HashMap<String, String> {
-    let mut command = adb_command();
-    command.args(["-s", serial, "shell", "getprop"]);
-    let output = match command_output_with_timeout(command, Duration::from_secs(5)) {
-        Ok(output) => output,
-        Err(_) => return HashMap::new(),
-    };
-    if !output.status.success() {
-        return HashMap::new();
-    }
-    parse_android_properties(&String::from_utf8_lossy(&output.stdout))
-}
-
-fn detect_android_device_impl() -> AndroidDeviceInfo {
-    let mut command = adb_command();
-    command.args(["devices", "-l"]);
-    let output = match command_output_with_timeout(command, Duration::from_secs(8)) {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return AndroidDeviceInfo {
-                status: "adb_missing".to_string(),
-                connected: false,
-                model: None,
-                region: None,
-                serial: None,
-                message: "ADB was not found. Install Android Platform Tools and make adb available in PATH."
-                    .to_string(),
-            };
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-            return AndroidDeviceInfo {
-                status: "not_found".to_string(),
-                connected: false,
-                model: None,
-                region: None,
-                serial: None,
-                message: "ADB did not respond. Reconnect the device or restart the ADB server."
-                    .to_string(),
-            };
-        }
-        Err(error) => {
-            return AndroidDeviceInfo {
-                status: "adb_missing".to_string(),
-                connected: false,
-                model: None,
-                region: None,
-                serial: None,
-                message: format!("ADB could not be started: {error}"),
-            };
-        }
-    };
-
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return AndroidDeviceInfo {
-            status: "not_found".to_string(),
-            connected: false,
-            model: None,
-            region: None,
-            serial: None,
-            message: if detail.is_empty() {
-                "ADB could not list connected devices. Restart ADB and try again.".to_string()
-            } else {
-                format!("ADB could not list connected devices: {detail}")
-            },
-        };
-    }
-
-    let rows = parse_adb_devices(&String::from_utf8_lossy(&output.stdout));
-    let mut result = device_status_from_rows(&rows);
-    if !result.connected {
-        return result;
-    }
-
-    let serial = result.serial.clone().unwrap_or_default();
-    let properties = adb_properties(&serial);
-    result.model = [
-        "ro.product.vendor.model",
-        "ro.product.model",
-        "ro.product.system.model",
-    ]
-    .iter()
-    .find_map(|property| {
-        properties
-            .get(*property)
-            .and_then(|model| normalize_model(model).ok())
-    })
-    .or_else(|| {
-        rows[0]
-            .model_hint
-            .as_deref()
-            .and_then(|model| normalize_model(model).ok())
-    });
-    result.region = [
-        "persist.omc.sales_code",
-        "ro.csc.sales_code",
-        "ril.sales_code",
-        "ro.boot.sales_code",
-        "ro.boot.carrierid",
-        "ro.boot.hwc",
-    ]
-    .iter()
-    .find_map(|property| {
-        properties
-            .get(*property)
-            .and_then(|region| normalize_detected_region(region))
-    });
-
-    result.message = match (&result.model, &result.region) {
-        (Some(model), Some(region)) => format!("Detected {model} with sales CSC {region}."),
-        (Some(model), None) => format!(
-            "Detected {model}, but the sales CSC was unavailable. Select the device's CSC manually."
-        ),
-        (None, _) => {
-            "The device is connected, but its Samsung model could not be read.".to_string()
-        }
-    };
-    result
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -3284,12 +3005,56 @@ async fn check_updates(model: String, region: String) -> Result<UpdateInfo, Stri
     .await
 }
 
+fn firmware_device_identity(
+    identity: samloader_odin::DownloadIdentity,
+) -> Result<FirmwareDeviceIdentity, String> {
+    let model = identity
+        .model
+        .as_deref()
+        .and_then(|value| normalize_model(value).ok())
+        .filter(|value| {
+            value.bytes().any(|b| b.is_ascii_alphabetic())
+                && value.bytes().any(|b| b.is_ascii_digit())
+        });
+    let region = identity
+        .sales_code
+        .as_deref()
+        .and_then(normalize_detected_region);
+    let bootloader_version = identity
+        .bootloader_version
+        .map(|s| s.trim().to_owned())
+        .filter(|s| {
+            !s.is_empty() && !matches!(s.to_ascii_uppercase().as_str(), "UNKNOWN" | "NONE" | "N/A")
+        });
+    if model.is_none() && region.is_none() && bootloader_version.is_none() {
+        return Err("This device returned no usable firmware identity. Enter the device model and sales CSC manually.".to_owned());
+    }
+    Ok(FirmwareDeviceIdentity {
+        model,
+        region,
+        bootloader_version,
+    })
+}
+
 #[tauri::command]
-async fn detect_android_device(state: State<'_, GuiState>) -> Result<AndroidDeviceInfo, String> {
+async fn read_download_identity(
+    state: State<'_, GuiState>,
+    backend: String,
+) -> Result<FirmwareDeviceIdentity, String> {
+    use samloader_odin::OdinError;
     run_exclusive_blocking(
         &state,
-        ActiveOperation::Device("Android device detection"),
-        move || Ok(detect_android_device_impl()),
+        ActiveOperation::Device("a Download Mode identity read"),
+        move || {
+            let backend = backend_from_str(&backend)?;
+            let identity = samloader_odin::query_download_identity(backend).map_err(|error| match error {
+                OdinError::DeviceInfoUnavailable => "The device did not return a readable identity in Download Mode. Enter its model and sales CSC manually.".to_string(),
+                OdinError::DeviceNotFound => "Connect one Samsung device in Download Mode and try again. You can also enter its model and sales CSC manually.".to_string(),
+                OdinError::MultipleDevices(_) => error.to_string(),
+                _ => format!("Could not read the device identity. Check the USB connection and selected backend, or enter the model and sales CSC manually. {error}"),
+            })?;
+            firmware_device_identity(identity)
+        },
     )
     .await
 }
@@ -3702,7 +3467,7 @@ fn main() {
             scan_firmware_folder,
             scan_firmware_zip,
             check_updates,
-            detect_android_device,
+            read_download_identity,
             prepare_download,
             detect_download_device,
             reboot_to_download,
@@ -3745,14 +3510,6 @@ mod tests {
         );
     }
 
-    fn adb_row(serial: &str, state: &str) -> AdbDeviceRow {
-        AdbDeviceRow {
-            serial: serial.to_string(),
-            state: state.to_string(),
-            model_hint: None,
-        }
-    }
-
     fn temp_test_dir(label: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3765,56 +3522,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_adb_devices_and_ignores_daemon_noise() {
-        let output = "* daemon started successfully\n\
-                      List of devices attached\n\
-                      R58M123456A device product:b0qxxx model:SM_S908B transport_id:1\n\
-                      emulator-5554 offline transport_id:2\n";
-        let rows = parse_adb_devices(output);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].serial, "R58M123456A");
-        assert_eq!(rows[0].state, "device");
-        assert_eq!(rows[0].model_hint.as_deref(), Some("SM_S908B"));
-        assert_eq!(rows[1].state, "offline");
-    }
+    fn download_identity_preserves_partial_fields_and_rejects_group_codes() {
+        let device = samloader_odin::DownloadIdentity {
+            model: Some(" sm-s931u1 ".into()),
+            sales_code: Some("oym".into()),
+            bootloader_version: Some("S931U1UESACZE1".into()),
+        };
+        let identity = firmware_device_identity(device).unwrap();
+        assert_eq!(identity.model.as_deref(), Some("SM-S931U1"));
+        assert_eq!(identity.region, None);
+        assert_eq!(
+            serde_json::to_value(&identity).unwrap(),
+            serde_json::json!({
+                "model": "SM-S931U1", "region": null, "bootloaderVersion": "S931U1UESACZE1"
+            })
+        );
 
-    #[test]
-    fn parses_android_properties_without_accepting_empty_values() {
-        let properties = parse_android_properties(
-            "[ro.product.model]: [SM-S931U1]\n\
-             [ro.csc.sales_code]: [XAA]\n\
-             [ro.boot.carrierid]: []\n",
-        );
-        assert_eq!(
-            properties.get("ro.product.model").map(String::as_str),
-            Some("SM-S931U1")
-        );
-        assert_eq!(
-            properties.get("ro.csc.sales_code").map(String::as_str),
-            Some("XAA")
-        );
-        assert!(!properties.contains_key("ro.boot.carrierid"));
-    }
+        let csc_only = samloader_odin::DownloadIdentity {
+            model: Some("UNKNOWN".into()),
+            sales_code: Some(" xaa ".into()),
+            bootloader_version: None,
+        };
+        let identity = firmware_device_identity(csc_only).unwrap();
+        assert_eq!(identity.model, None);
+        assert_eq!(identity.region.as_deref(), Some("XAA"));
+        assert_eq!(identity.bootloader_version, None);
 
-    #[test]
-    fn selects_consumer_friendly_adb_statuses() {
-        assert_eq!(device_status_from_rows(&[]).status, "not_found");
-        assert_eq!(
-            device_status_from_rows(&[adb_row("one", "device"), adb_row("two", "device")]).status,
-            "multiple"
-        );
-        assert_eq!(
-            device_status_from_rows(&[adb_row("one", "unauthorized")]).status,
-            "unauthorized"
-        );
-        assert_eq!(
-            device_status_from_rows(&[adb_row("one", "offline")]).status,
-            "offline"
-        );
-        let connected = device_status_from_rows(&[adb_row("one", "device")]);
-        assert_eq!(connected.status, "connected");
-        assert!(connected.connected);
-        assert_eq!(connected.serial.as_deref(), Some("one"));
+        let unavailable = samloader_odin::DownloadIdentity {
+            model: Some("unknown".into()),
+            sales_code: Some("OXM".into()),
+            bootloader_version: Some("N/A".into()),
+        };
+        assert!(firmware_device_identity(unavailable).is_err());
     }
 
     #[test]

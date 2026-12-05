@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.5
+
+- Firmware Explorer now reads the model, sales code, and available bootloader
+  version directly from a phone in Samsung Download Mode using DVIF. A complete
+  model and sales code start a firmware search. Manual entry is available for
+  phones that omit these fields or do not support the query.
+
 ## 2.0.4
 
 - Open or drop a firmware ZIP in Firmware Explorer to see its packages with

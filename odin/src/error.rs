@@ -22,6 +22,10 @@ pub enum OdinError {
     #[error("Failed to detect compatible download-mode device.")]
     DeviceNotFound,
 
+    /// The device did not return usable identity fields for the DVIF query.
+    #[error("Download Mode device identity is unavailable")]
+    DeviceInfoUnavailable,
+
     /// More than one compatible device matched the requested operation.
     #[error(
         "Multiple compatible devices were detected ({0}). Disconnect all but the intended device and try again."

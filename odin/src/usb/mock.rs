@@ -92,7 +92,11 @@ impl UsbTransfer for MockBackend {
 
         match self.state {
             State::Uninitialized => {
-                if self.incoming_buffer == b"ODIN" {
+                if self.incoming_buffer == b"DVIF" {
+                    self.outgoing_queue
+                        .extend(b"@#MODEL=SM-F968B;SALES=TUR;VER=F968BXXS7BZH3;");
+                    self.incoming_buffer.clear();
+                } else if self.incoming_buffer == b"ODIN" {
                     if self.verbose {
                         eprintln!("MockBackend: Handshake matching ODIN -> LOKE");
                     }

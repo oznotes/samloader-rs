@@ -41,6 +41,15 @@ describe("download destination safety", () => {
     expect(detectedFirmwareIdentity({ model: null, region: " xaa " }))
       .toEqual({ model: "", region: "XAA" });
   });
+
+  it("only accepts usable Download Mode fields for automatic search", () => {
+    expect(detectedFirmwareIdentity({ model: " sm-s931b ", region: " tgy " }))
+      .toEqual({ model: "SM-S931B", region: "TGY" });
+    expect(detectedFirmwareIdentity({ model: "SM S931B", region: "????" }))
+      .toEqual({ model: "", region: "" });
+    expect(detectedFirmwareIdentity({ model: "SM-S931B", region: "EU" }))
+      .toEqual({ model: "SM-S931B", region: "" });
+  });
 });
 
 describe("PowerShell CLI rendering", () => {
