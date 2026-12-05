@@ -14,8 +14,9 @@
 // limitations under the License.
 
 use crate::{flash::validate_pit_layout, print_error};
+use indicatif::{ProgressBar, ProgressStyle};
 use samloader_odin::{
-    OdinManager, UsbBackendOption, create_backend, detect_device, verify_md5_footer,
+    OdinManager, UsbBackendOption, create_backend, detect_device, verify_md5_footer_with_progress,
 };
 use samloader_pit::PitData;
 use std::ffi::OsString;
@@ -382,7 +383,18 @@ pub(crate) fn action_verify_md5(files: &[String]) -> i32 {
                 continue;
             }
         };
-        match verify_md5_footer(&file) {
+        let bar = ProgressBar::no_length().with_style(
+            ProgressStyle::with_template("[{bar:40}] {bytes}/{total_bytes} ({bytes_per_sec})")
+                .unwrap_or_else(|_| ProgressStyle::default_bar()),
+        );
+        let result = verify_md5_footer_with_progress(file, |bytes, total| {
+            if bytes == 0 {
+                bar.set_length(total);
+            }
+            bar.set_position(bytes);
+        });
+        bar.finish_and_clear();
+        match result {
             Ok(()) => {
                 println!("MD5 verification successful!\n");
             }

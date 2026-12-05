@@ -27,7 +27,7 @@ pub use device_info::{DownloadIdentity, query_download_identity};
 pub use error::{LokeError, OdinError};
 pub use firmware::{
     FirmwareFile, FirmwareInfo, FirmwareLz4File, Lz4FrameHeader, validate_firmware_plan,
-    validate_lz4_frame, verify_md5_footer,
+    validate_lz4_frame, verify_md5_footer, verify_md5_footer_with_progress,
 };
 pub use odin::{OdinManager, reboot_download};
 pub use usb::{

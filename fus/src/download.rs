@@ -819,18 +819,17 @@ fn verify_tar_md5_footer(
         .ok_or_else(|| Error::Integrity {
             message: format!("{name:?} has no TAR null separator before its MD5 footer"),
         })?;
-    let footer_text =
-        std::str::from_utf8(&tail[null_index + 1..]).map_err(|error| Error::Integrity {
-            message: format!("{name:?} has a non-text MD5 footer: {error}"),
-        })?;
-    let footer_line = footer_text.lines().last().ok_or_else(|| Error::Integrity {
-        message: format!("{name:?} has an empty MD5 footer"),
-    })?;
-    let expected_hex = footer_line
-        .as_bytes()
+    let raw_footer = &tail[null_index + 1..];
+    let footer = raw_footer.strip_suffix(b"\n").unwrap_or(raw_footer);
+    let line_start = footer
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |i| i + 1);
+    let expected_hex = footer[line_start..]
         .get(..32)
+        .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
         .ok_or_else(|| Error::Integrity {
-            message: format!("{name:?} has a truncated MD5 footer"),
+            message: format!("{name:?} has an invalid MD5 footer"),
         })?;
     let mut expected = [0_u8; 16];
     for (index, pair) in expected_hex.chunks_exact(2).enumerate() {
@@ -842,20 +841,10 @@ fn verify_tar_md5_footer(
         })?;
     }
 
-    let payload_size = total_size
-        .checked_sub(footer_line.len() as u64 + 1)
-        .ok_or_else(|| Error::Integrity {
-            message: format!("{name:?} has an invalid MD5 footer position"),
-        })?;
-    let already_hashed = total_size.saturating_sub(tail.len() as u64);
-    let tail_payload_len = payload_size
-        .checked_sub(already_hashed)
-        .and_then(|length| usize::try_from(length).ok())
-        .filter(|length| *length <= tail.len())
-        .ok_or_else(|| Error::Integrity {
-            message: format!("{name:?} has an inconsistent MD5 footer boundary"),
-        })?;
-    hasher.update(&tail[..tail_payload_len]);
+    // Signed metadata is part of the payload. A lone LF before an
+    // unterminated digest is the older unsigned separator.
+    let legacy_separator = !raw_footer.ends_with(b"\n") && &footer[..line_start] == b"\n";
+    hasher.update(&tail[..null_index + 1 + line_start - usize::from(legacy_separator)]);
     if hasher.finalize() != expected {
         return Err(Error::Integrity {
             message: format!("legacy MD5 footer mismatch in {name:?}"),
@@ -1086,6 +1075,32 @@ mod tests {
         drop(owned);
         assert!(success_path.exists());
         fs::remove_file(success_path).unwrap();
+    }
+
+    #[test]
+    fn streamed_md5_uses_raw_checksum_line_offset() {
+        let mut data = vec![0; 8192];
+        data.extend_from_slice(b"signed metadata\r\n");
+        let signed_len = data.len();
+        for byte in fast_md5::digest(&data) {
+            write!(data, "{byte:02x}").unwrap();
+        }
+        data.extend_from_slice(b" AP_\xff.tar");
+        let verify = |data: &[u8]| {
+            let mut digest = fast_md5::Md5::new();
+            let mut tail = Vec::new();
+            for chunk in data.chunks(255) {
+                update_md5_with_trailing_window(&mut digest, &mut tail, chunk);
+            }
+            verify_tar_md5_footer("AP.tar.md5", data.len() as u64, digest, &tail)
+        };
+        for ending in [b"\n".as_slice(), b"\r\n", b""] {
+            let mut file = data.clone();
+            file.extend_from_slice(ending);
+            verify(&file).unwrap();
+            file[signed_len - 3] ^= 1;
+            assert!(matches!(verify(&file), Err(Error::Integrity { .. })));
+        }
     }
 
     #[test]

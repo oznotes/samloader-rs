@@ -3,7 +3,6 @@ import {
   ArrowsClockwise,
   Check,
   CheckCircle,
-  Circle,
   Copy,
   DeviceMobile,
   DownloadSimple,
@@ -190,7 +189,15 @@ type VerifyRow = {
   file: string;
   status: "pending" | "checking" | "ok" | "error";
   message: string;
+  progress?: { bytes: number; total: number };
 };
+
+type VerifyResult = { file: string; ok: boolean; message: string };
+
+function finishVerification(row: VerifyRow, result?: VerifyResult): VerifyRow {
+  if (row.status !== "checking" || !result) return row;
+  return { file: row.file, status: result.ok ? "ok" : "error", message: result.message };
+}
 
 const basename = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 
@@ -461,6 +468,7 @@ export function App() {
 
   const [verifyRows, setVerifyRows] = useState<VerifyRow[]>([]);
   const [verifyError, setVerifyError] = useState("");
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const downloadCancelRef = useRef<HTMLButtonElement>(null);
   const flashCancelRef = useRef<HTMLButtonElement>(null);
   const closeCancelRef = useRef<HTMLButtonElement>(null);
@@ -595,6 +603,14 @@ export function App() {
       else setFlashState("active");
     });
 
+    const unlistenVerifyProgress = listen<{ file: string; bytes: number; total: number }>("verify-progress", ({ payload }) => {
+      setVerifyRows((rows) => rows.map((row) => row.file === payload.file && row.status === "checking"
+        ? { ...row, progress: { bytes: payload.bytes, total: payload.total } }
+        : row));
+    });
+    const unlistenVerifyResult = listen<VerifyResult>("verify-result", ({ payload }) => {
+      setVerifyRows((rows) => rows.map((row) => row.file === payload.file ? finishVerification(row, payload) : row));
+    });
     const unlistenDrop = getCurrentWebview().onDragDropEvent(({ payload }) => handleFileDrag(payload));
 
     const unlistenCloseBlocked = listen<string>("close-blocked", (event) => {
@@ -607,6 +623,8 @@ export function App() {
       void unlistenDrop.then((fn) => fn());
       void unlistenDownload.then((fn) => fn());
       void unlistenFlash.then((fn) => fn());
+      void unlistenVerifyProgress.then((fn) => fn());
+      void unlistenVerifyResult.then((fn) => fn());
       void unlistenCloseBlocked.then((fn) => fn());
     };
   }, []);
@@ -1201,22 +1219,21 @@ export function App() {
   }
 
   async function verifyAll() {
-    if (!verifyRows.length || verifyRows.some((row) => row.status === "checking")) return;
+    if (!verifyRows.length || verifyBusy) return;
+    setVerifyBusy(true);
     setVerifyError("");
-    setVerifyRows((rows) => rows.map((row) => ({ ...row, status: "checking", message: "Verifying..." })));
+    const files = verifyRows.map((row) => row.file);
+    setVerifyRows((rows) => rows.map((row) => ({ file: row.file, status: "checking", message: "Queued" })));
     try {
-      const result = await invoke<Array<{ file: string; ok: boolean; message: string }>>("verify_md5_files", {
-        files: verifyRows.map((row) => row.file),
-      });
+      const result = await invoke<VerifyResult[]>("verify_md5_files", { files });
       const byFile = new Map(result.map((entry) => [entry.file, entry]));
-      setVerifyRows((rows) => rows.map((row) => {
-        const entry = byFile.get(row.file);
-        return entry ? { ...row, status: entry.ok ? "ok" : "error", message: entry.message } : row;
-      }));
+      setVerifyRows((rows) => rows.map((row) => finishVerification(row, byFile.get(row.file))));
     } catch (error) {
       const message = errorMessage(error);
       setVerifyError(message);
-      setVerifyRows((rows) => rows.map((row) => row.status === "checking" ? { ...row, status: "error", message } : row));
+      setVerifyRows((rows) => rows.map((row) => row.status === "checking" ? { file: row.file, status: "error", message } : row));
+    } finally {
+      setVerifyBusy(false);
     }
   }
 
@@ -1707,13 +1724,18 @@ export function App() {
                 {verifyError && <div className="inline-error" role="alert"><WarningOctagon /> {verifyError}</div>}
                 {verifyRows.map((row) => (
                   <div className={`file-row ${row.status === "error" ? "file-error" : ""}`} key={row.file}>
-                    {row.status === "ok" ? <SealCheck weight="fill" /> : row.status === "checking" ? <Circle className="spin" /> : row.status === "error" ? <WarningOctagon weight="fill" /> : <FileArchive />}
-                    <code>{basename(row.file)}</code>
-                    <span>{row.message}</span>
+                    {row.status === "ok" ? <SealCheck weight="fill" /> : row.progress ? <ArrowsClockwise className="spin" /> : row.status === "error" ? <WarningOctagon weight="fill" /> : <FileArchive />}
+                    <code title={row.file}>{basename(row.file)}</code>
+                    {row.progress ? (
+                      <div className="verify-progress">
+                        <span>{fmtBytes(row.progress.bytes)} / {fmtBytes(row.progress.total)}</span>
+                        <Progress value={row.progress.total ? 100 * row.progress.bytes / row.progress.total : 0} label={`Hashing ${basename(row.file)}`} />
+                      </div>
+                    ) : <span>{row.message}</span>}
                     <button className="row-remove" disabled={row.status === "checking"} aria-label={`Remove ${basename(row.file)}`} onClick={() => setVerifyRows((rows) => rows.filter((item) => item.file !== row.file))}><X /></button>
                   </div>
                 ))}
-                {verifyRows.length > 0 && <div className="row"><button className="primary" disabled={verifyRows.some((row) => row.status === "checking")} onClick={verifyAll}><SealCheck weight="bold" /> Verify all</button><button className="ghost" disabled={verifyRows.some((row) => row.status === "checking")} onClick={() => { setVerifyRows([]); setVerifyError(""); }}>Clear list</button></div>}
+                {verifyRows.length > 0 && <div className="row"><button className="primary" disabled={verifyBusy} onClick={verifyAll}><SealCheck weight="bold" /> Verify all</button><button className="ghost" disabled={verifyBusy} onClick={() => { setVerifyRows([]); setVerifyError(""); }}>Clear list</button></div>}
               </div>
             )}
 

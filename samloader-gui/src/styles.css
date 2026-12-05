@@ -2192,6 +2192,17 @@ input:focus {
   grid-template-columns: 24px minmax(0, 1fr) minmax(120px, auto) 32px;
 }
 
+.verify-progress {
+  display: grid;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.verify-progress .progress {
+  height: 5px;
+  margin: 0;
+}
+
 .file-row.file-error {
   border-color: color-mix(in oklab, var(--danger) 45%, var(--border));
 }

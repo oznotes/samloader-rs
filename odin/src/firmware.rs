@@ -22,7 +22,18 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 const LZ4_HEADER_SIZE: usize = 15;
 
 /// Verifies the trailing MD5 checksum appended to `.tar.md5` package files.
-pub fn verify_md5_footer<R: Read + Seek>(mut reader: R) -> io::Result<()> {
+pub fn verify_md5_footer<R: Read + Seek>(reader: R) -> io::Result<()> {
+    verify_md5_footer_with_progress(reader, |_, _| {})
+}
+
+/// Verifies the same footer as [`verify_md5_footer`] and reports the number of
+/// bytes hashed and the total payload length. The callback runs on the calling
+/// thread, first at zero and then after each chunk. The returned result tells
+/// the caller whether the completed digest matched.
+pub fn verify_md5_footer_with_progress<R: Read + Seek>(
+    mut reader: R,
+    mut progress: impl FnMut(u64, u64),
+) -> io::Result<()> {
     let file_size = reader.seek(SeekFrom::End(0))?;
 
     if file_size < 34 {
@@ -40,56 +51,58 @@ pub fn verify_md5_footer<R: Read + Seek>(mut reader: R) -> io::Result<()> {
     let mut last_bytes = vec![0u8; (file_size - seek_pos) as usize];
     reader.read_exact(&mut last_bytes)?;
 
-    // Find the last null byte (0x00)
-    let mut last_null_idx = None;
-    for i in (0..last_bytes.len()).rev() {
-        if last_bytes[i] == 0 {
-            last_null_idx = Some(i);
-            break;
-        }
-    }
-
-    let Some(null_idx) = last_null_idx else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Could not find a valid null separator for the MD5 footer",
-        ));
-    };
-
-    let footer_start = null_idx + 1;
-    let footer_bytes = &last_bytes[footer_start..];
-    let footer_str = String::from_utf8_lossy(footer_bytes);
-    let footer_line = footer_str.lines().last().unwrap_or_default();
-
-    if footer_line.len() < 32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Could not find a valid MD5 checksum at the end of the file",
-        ));
-    }
-
-    let expected_hex = &footer_line[..32];
+    let null_idx = last_bytes
+        .iter()
+        .rposition(|&byte| byte == 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Could not find a valid null separator for the MD5 footer",
+            )
+        })?;
+    let raw_footer = &last_bytes[null_idx + 1..];
+    let footer = raw_footer.strip_suffix(b"\n").unwrap_or(raw_footer);
+    // Metadata lines before the checksum belong to the hashed payload. The
+    // filename after the hex digest may contain arbitrary non-UTF-8 bytes.
+    let line_start = footer
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |i| i + 1);
+    let expected_hex = footer[line_start..]
+        .get(..32)
+        .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Could not find a valid MD5 checksum at the end of the file",
+            )
+        })?;
     let mut expected_bytes = [0u8; 16];
-    for i in 0..16 {
-        let hex_byte = &expected_hex[i * 2..i * 2 + 2];
-        expected_bytes[i] = u8::from_str_radix(hex_byte, 16)
+    for (byte, pair) in expected_bytes.iter_mut().zip(expected_hex.chunks_exact(2)) {
+        let hex =
+            std::str::from_utf8(pair).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        *byte = u8::from_str_radix(hex, 16)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     }
-
-    // The payload size is the exact position up to the MD5 footer text
-    let payload_size = file_size - footer_line.len() as u64 - 1;
+    // Older packages put a single LF *before* an unterminated checksum as
+    // their footer delimiter. They hash through the TAR terminator itself.
+    let legacy_separator = !raw_footer.ends_with(b"\n") && &footer[..line_start] == b"\n";
+    let payload_size =
+        seek_pos + (null_idx + 1 + line_start - usize::from(legacy_separator)) as u64;
 
     // Reset file pointer and compute MD5 over the payload only
     reader.seek(SeekFrom::Start(0))?;
     let mut hasher = Md5::new();
     let mut buffer = [0u8; 128 * 1024];
     let mut remaining = payload_size;
+    progress(0, payload_size);
 
     while remaining > 0 {
         let to_read = std::cmp::min(remaining, buffer.len() as u64) as usize;
         reader.read_exact(&mut buffer[..to_read])?;
         hasher.update(&buffer[..to_read]);
         remaining -= to_read as u64;
+        progress(payload_size - remaining, payload_size);
     }
 
     let calculated_digest = hasher.finalize();
@@ -501,6 +514,56 @@ mod tests {
     use super::validate_lz4_frame;
     use lz4_flex::frame::{BlockSize, FrameEncoder, FrameInfo};
     use std::io::Write;
+
+    #[test]
+    fn verifies_md5_and_reports_only_hashed_payload_bytes() {
+        let mut package = vec![0; 256 * 1024 + 17];
+        package.extend_from_slice(b"metadata\r\nsecond line\n");
+        let total = package.len() as u64;
+        let digest = fast_md5::digest(&package);
+        for byte in digest {
+            write!(package, "{byte:02x}").unwrap();
+        }
+        package.extend_from_slice(b"  AP_\xff.tar");
+        let verify = |data: &[u8]| {
+            let mut positions = Vec::new();
+            let result = super::verify_md5_footer_with_progress(
+                std::io::Cursor::new(data),
+                |bytes, size| {
+                    assert_eq!(size, total);
+                    positions.push(bytes);
+                },
+            );
+            assert_eq!(positions, [0, 128 * 1024, 256 * 1024, total]);
+            assert_eq!(
+                result.is_ok(),
+                super::verify_md5_footer(std::io::Cursor::new(data)).is_ok()
+            );
+            result
+        };
+        for ending in [b"\n".as_slice(), b"\r\n", b""] {
+            let mut data = package.clone();
+            data.extend_from_slice(ending);
+            verify(&data).unwrap();
+            data[total as usize - 2] ^= 1;
+            assert_eq!(
+                verify(&data).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_digest_returns_an_error_before_hashing() {
+        let mut package = vec![0; 1024];
+        package.extend_from_slice(b"0123456789abcdef0123456789abcde");
+        package.extend_from_slice("é\n".as_bytes());
+        let result =
+            super::verify_md5_footer_with_progress(std::io::Cursor::new(package), |_, _| {
+                panic!("invalid digest triggered hashing")
+            });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
 
     fn encode_frame(payload: &[u8], content_checksum: bool) -> Vec<u8> {
         let frame_info = FrameInfo::new()

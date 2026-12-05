@@ -6,7 +6,7 @@ use samloader_fus::{DownloadProgress, FusClient, extract_firmware_zip_entries, f
 use samloader_odin::{
     FirmwareFile, FirmwareInfo, FirmwareLz4File, Lz4FrameHeader, OdinManager, UsbBackendOption,
     create_backend, detect_device_present_checked, reboot_download, validate_firmware_plan,
-    verify_md5_footer,
+    verify_md5_footer, verify_md5_footer_with_progress,
 };
 use samloader_pit::{DeviceType, PitData, PitEntry};
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,13 @@ struct VerifyResult {
     file: String,
     ok: bool,
     message: String,
+}
+
+#[derive(Clone, Serialize)]
+struct VerifyProgress<'a> {
+    file: &'a str,
+    bytes: u64,
+    total: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3194,21 +3201,40 @@ fn pit_snapshot_bytes(
 }
 
 #[tauri::command]
-async fn verify_md5_files(files: Vec<String>) -> Result<Vec<VerifyResult>, String> {
+async fn verify_md5_files(app: AppHandle, files: Vec<String>) -> Result<Vec<VerifyResult>, String> {
     run_blocking(move || {
         Ok(files
             .into_iter()
-            .map(|file| match File::open(&file).and_then(verify_md5_footer) {
-                Ok(_) => VerifyResult {
+            .map(|file| {
+                let result = File::open(&file).and_then(|reader| {
+                    let mut last = Instant::now();
+                    verify_md5_footer_with_progress(reader, |bytes, total| {
+                        if bytes == 0
+                            || bytes == total
+                            || last.elapsed() >= Duration::from_millis(150)
+                        {
+                            let _ = app.emit(
+                                "verify-progress",
+                                VerifyProgress {
+                                    file: &file,
+                                    bytes,
+                                    total,
+                                },
+                            );
+                            last = Instant::now();
+                        }
+                    })
+                });
+                let row = VerifyResult {
                     file,
-                    ok: true,
-                    message: "MD5 verification successful".to_string(),
-                },
-                Err(e) => VerifyResult {
-                    file,
-                    ok: false,
-                    message: e.to_string(),
-                },
+                    ok: result.is_ok(),
+                    message: match result {
+                        Ok(()) => "MD5 verification successful".into(),
+                        Err(error) => error.to_string(),
+                    },
+                };
+                let _ = app.emit("verify-result", &row);
+                row
             })
             .collect())
     })
